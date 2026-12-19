@@ -1,0 +1,35 @@
+name: Advance Menu
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm
+    steps:
+      - name: Tools (dma330as, firm_builder)
+        run: |
+          git clone --depth 1 https://github.com/profi200/dma330as /tmp/dma330as
+          make -C /tmp/dma330as && cp /tmp/dma330as/dma330as /usr/local/bin/
+          git clone --depth 1 --recurse-submodules https://github.com/derrekr/ctr_firm_builder.git /tmp/fb
+          make -C /tmp/fb && cp /tmp/fb/firm_builder /usr/local/bin/
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - name: Build
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          make -j"$(nproc)"
+      - name: Package
+        run: |
+          mkdir -p out/luma/payloads out/3ds/open_agb_firm
+          cp open_agb_firm.firm out/luma/payloads/x_advance_menu.firm
+          cp resources/gba_db.bin out/3ds/open_agb_firm/
+          cp LICENSE.txt README.md out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Advance-Menu
+          path: out

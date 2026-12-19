@@ -41,6 +41,10 @@
 
 
 static KHandle g_frameReadyEvent = 0;
+// Advance Menu: play time - start of the session and the ROM, written to playlog.txt at the end
+static RtcTimeDate g_playStart;
+static char g_playRom[256];
+static bool g_playing = false;
 
 
 
@@ -173,7 +177,8 @@ static Result showFileBrowser(char romAndSavePath[512])
 			res = fsLoadPathFromFile("lastdir.txt", lastDir);
 			if(res != RES_OK)
 			{
-				if(res == RES_FR_NO_FILE) strcpy(lastDir, "sdmc:/");
+				// Advance Menu: the GBA games folder first
+				if(res == RES_FR_NO_FILE) strcpy(lastDir, "sdmc:/roms/gba");
 				else                      break;
 			}
 
@@ -284,6 +289,9 @@ Result oafInitAndRun(void)
 			// Try to load the ROM path from autoboot.txt.
 			// If this file doesn't exist show the file browser.
 			res = fsLoadPathFromFile("autoboot.txt", filePath);
+			// Advance Menu: used once (a forwarder writes it before each start; left behind it
+			// would skip the list every time)
+			if(res == RES_OK) fUnlink("autoboot.txt");
 			if(res == RES_FR_NO_FILE)
 			{
 				res = showFileBrowser(filePath);
@@ -296,6 +304,7 @@ Result oafInitAndRun(void)
 			char *const romFilePath = (char*)calloc(strlen(filePath)+1, 1);
 			if(romFilePath == NULL) { res = RES_OUT_OF_MEM; break; }
 			strcpy(romFilePath, filePath);
+			strncpy(g_playRom, filePath, sizeof(g_playRom) - 1);
 
 			// Load the ROM file.
 			u32 romSize;
@@ -341,6 +350,8 @@ Result oafInitAndRun(void)
 				// Sync LgyCap start with LCD VBlank.
 				GFX_waitForVBlank0();
 				LGY11_switchMode();
+				MCU_getRtcTimeDate(&g_playStart);
+				g_playing = true;
 			}
 		} while(0);
 	}
@@ -369,10 +380,33 @@ void oafUpdate(void)
 	clearEvent(g_frameReadyEvent);
 }
 
+// one line per session: start;end;ROM (times of the console clock)
+static void writePlayLog(void)
+{
+	if(!g_playing) return;
+	g_playing = false;
+	RtcTimeDate end;
+	MCU_getRtcTimeDate(&end);
+	char line[320];
+	const u32 len = ee_snprintf(line, sizeof(line),
+	           "%04X-%02X-%02X %02X:%02X:%02X;%04X-%02X-%02X %02X:%02X:%02X;%s\n",
+	           g_playStart.year + 0x2000, g_playStart.mon, g_playStart.day,
+	           g_playStart.hour, g_playStart.min, g_playStart.sec,
+	           end.year + 0x2000, end.mon, end.day, end.hour, end.min, end.sec, g_playRom);
+	FHandle f;
+	if(fOpen(&f, "playlog.txt", FA_WRITE | FA_OPEN_APPEND) == RES_OK)
+	{
+		u32 written;
+		fWrite(f, line, len < sizeof(line) ? len : sizeof(line) - 1, &written);
+		fClose(f);
+	}
+}
+
 void oafFinish(void)
 {
 	// frameReadyEvent deleted by this function.
 	OAF_videoExit();
 	g_frameReadyEvent = 0;
-	LGY11_deinit();
+	LGY11_deinit(); // (writes the save)
+	writePlayLog();
 }

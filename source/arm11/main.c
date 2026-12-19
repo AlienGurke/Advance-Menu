@@ -30,6 +30,7 @@
 
 int main(void)
 {
+	bool reboot = false; // Advance Menu: HOME = save and restart (hold X: back in the menu)
 	Result res = oafParseConfigEarly();
 	GFX_init(GFX_BGR8, GFX_BGR565, GFX_TOP_2D);
 	changeBacklight(0); // Apply backlight config.
@@ -41,7 +42,13 @@ int main(void)
 		while(1)
 		{
 			hidScanInput();
-			if(hidGetExtraKeys(0) & (KEY_POWER_HELD | KEY_POWER)) break;
+			const u32 extra = hidGetExtraKeys(0);
+			if(extra & (KEY_POWER_HELD | KEY_POWER)) break;
+			if(extra & KEY_HOME)
+			{
+				reboot = true;
+				break;
+			}
 
 			oafUpdate();
 		}
@@ -54,6 +61,7 @@ int main(void)
 	GFX_deinit();
 	fUnmount(FS_DRIVE_SDMC); // TODO: Move elsewhere. __systemDeinit() already calls it.
 
+	if(reboot) power_reboot();
 	power_off();
 
 	return 0;
