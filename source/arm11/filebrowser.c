@@ -16,6 +16,7 @@
  *   along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include "types.h"
@@ -33,7 +34,7 @@
 #define MAX_DIR_ENTRIES   (1000u)
 #define DIR_READ_BLOCKS   (10u)
 #define SCREEN_COLS       (53u - 1) // - 1 because the console inserts a newline after the last line otherwise.
-#define SCREEN_ROWS       (24u)
+#define SCREEN_ROWS       (20u) // list rows (24 rows of the 6x10 font: plus heading and hints)
 
 #define ENT_TYPE_FILE  (0)
 #define ENT_TYPE_DIR   (1)
@@ -121,18 +122,42 @@ scanEnd:
 	return res;
 }
 
+#define LIST_TOP (3u) // first list row (rows 1-2: heading)
+
+// the name as shown: without ".gba" and without the (Region) parts
+static void shownName(char *out, u32 outSize, const char *name, bool isFile)
+{
+	u32 len = strlen(name);
+	if(isFile && len > 4) len -= 4; // ".gba" (the filter)
+	u32 o = 0;
+	int depth = 0;
+	for(u32 i = 0; i < len && o + 1 < outSize; i++)
+	{
+		const char c = name[i];
+		if(isFile && (c == '(' || c == '[')) { depth++; continue; }
+		if(isFile && (c == ')' || c == ']')) { if(depth) depth--; continue; }
+		if(!depth) out[o++] = c;
+	}
+	while(o && out[o - 1] == ' ') o--;
+	out[o] = '\0';
+	if(o == 0) safeStrcpy(out, name, outSize);
+}
+
 static void showDirList(const DirList *const dList, u32 start)
 {
 	// Clear screen.
 	ee_printf("\x1b[2J");
+	ee_printf("\x1b[1;H\x1b[36;1m Advance Menu\x1b[37;1m  %lu %s", dList->num, dList->num == 1 ? "Spiel" : "Spiele");
+	ee_printf("\x1b[%lu;H\x1b[37m A Starten   B Ordner hoch", LIST_TOP + SCREEN_ROWS + 1);  // row 24
 
 	const u32 listLength = (dList->num - start > SCREEN_ROWS ? start + SCREEN_ROWS : dList->num);
 	for(u32 i = start; i < listLength; i++)
 	{
-		const char *const printStr =
-			(*dList->ptrs[i] == ENT_TYPE_FILE ? "\x1b[%lu;H\x1b[37;1m %.52s" : "\x1b[%lu;H\x1b[33;1m %.52s");
-
-		ee_printf(printStr, i - start + 1, &dList->ptrs[i][1]);
+		const bool isFile = *dList->ptrs[i] == ENT_TYPE_FILE;
+		char name[SCREEN_COLS];
+		shownName(name, sizeof(name) - 2, &dList->ptrs[i][1], isFile);
+		const char *const printStr = (isFile ? "\x1b[%lu;H\x1b[37;1m  %s" : "\x1b[%lu;H\x1b[33;1m  %s/");
+		ee_printf(printStr, i - start + LIST_TOP, name);
 	}
 }
 
@@ -157,8 +182,8 @@ Result browseFiles(const char *const basePath, char selected[512])
 	s32 oldCursorPos = 0;
 	while(1)
 	{
-		ee_printf("\x1b[%lu;H ", oldCursorPos - windowPos + 1);      // Clear old cursor.
-		ee_printf("\x1b[%lu;H\x1b[37m>", cursorPos - windowPos + 1); // Draw cursor.
+		ee_printf("\x1b[%lu;H ", oldCursorPos - windowPos + LIST_TOP);          // Clear old cursor.
+		ee_printf("\x1b[%lu;H\x1b[36;1m>", cursorPos - windowPos + LIST_TOP); // Draw cursor.
 		GFX_flushBuffers();
 
 		u32 kDown;
