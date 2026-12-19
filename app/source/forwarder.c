@@ -323,7 +323,7 @@ bool fwdInstall(const char *romPath, const char *title, const u8 *icon48, const 
 			r = AM_FinishCiaInstall(h);
 			if(R_SUCCEEDED(r)) break;
 		}
-		if(R_FAILED(r)) { snprintf(err, errSize, "Installieren fehlgeschlagen (%08lX).", r); break; }
+		if(R_FAILED(r)) { snprintf(err, errSize, "Installieren fehlgeschlagen (%08lX).", (unsigned long)r); break; }
 		*tidOut = tid;
 		ok = true;
 	} while(0);
@@ -337,7 +337,7 @@ bool fwdRemove(u64 tid, char *err, size_t errSize)
 	const Result r = AM_DeleteTitle(MEDIATYPE_SD, tid);
 	if(R_FAILED(r) && titleInstalled(tid))
 	{
-		snprintf(err, errSize, "Entfernen fehlgeschlagen (%08lX).", r);
+		snprintf(err, errSize, "Entfernen fehlgeschlagen (%08lX).", (unsigned long)r);
 		return false;
 	}
 	char map[96];
