@@ -67,6 +67,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: sh forwarder/cia/build-cia.sh forwarder/Forwarder.elf forwarder_template.cia
+      - name: Check the patcher on the template (on the PC)
+        run: |
+          cd tools/fwd-test
+          cp ../../forwarder_template.cia .
+          sed 's#"sdmc:/3ds/advance_menu/forwarders"#"map"#; s#mkdir("sdmc:/3ds[^)]*);##g' ../../app/source/forwarder.c > forwarder.c
+          sed 's#<3ds.h>#"3ds.h"#' ../../app/source/forwarder.h > forwarder.h
+          mkdir -p map
+          gcc -O1 -I. -o harness harness.c forwarder.c ../../app/source/sha256.c
+          ./harness
+          python3 check.py forwarder_template.cia | head -1
+          python3 check.py out.cia
       - uses: actions/upload-artifact@v4
         with:
           name: forwarder-template
