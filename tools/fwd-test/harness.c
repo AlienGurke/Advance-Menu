@@ -16,9 +16,11 @@ int main(int argc, char **argv)
 	fclose(f);
 	u8 icon[48 * 48 * 4];
 	for(int i = 0; i < 48 * 48 * 4; i++) icon[i] = (u8)i;
+	static u8 banner[256 * 128 * 4];
+	for(int i = 0; i < 256 * 128 * 4; i++) banner[i] = (u8)((i / 4) % 256 < 128 ? 0 : i * 7);
 	u64 tid = 0;
 	char err[200] = "";
-	const bool ok = fwdInstall("sdmc:/roms/gba/Pokemon - Smaragd-Edition (Germany).gba", "Pok\xc3\xa9mon - Smaragd-Edition", icon, &tid, err, sizeof(err));
+	const bool ok = fwdInstall("sdmc:/roms/gba/Pokemon - Smaragd-Edition (Germany).gba", "Pok\xc3\xa9mon - Smaragd-Edition", icon, banner, &tid, err, sizeof(err));
 	printf("ok=%d tid=%016llX %s\n", ok, (unsigned long long)tid, err);
 	return ok ? 0 : 1;
 }

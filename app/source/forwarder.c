@@ -7,6 +7,7 @@
 // Copyright (C) 2026 AlienGurke. GPL-3.0-or-later.
 
 #include "forwarder.h"
+#include "banner.h"
 #include "sha256.h"
 
 #include <dirent.h>
@@ -184,7 +185,8 @@ static void patchSmdh(u8 *smdh, const char *title, const u8 *icon48)
 
 // ---------------------------------------------------------------------------------------------
 
-bool fwdInstall(const char *romPath, const char *title, const u8 *icon48, u64 *tidOut, char *err, size_t errSize)
+bool fwdInstall(const char *romPath, const char *title, const u8 *icon48, const u8 *banner, u64 *tidOut, char *err,
+                size_t errSize)
 {
 	const u32 size = forwarder_template_bin_size;
 	u8 *cia = malloc(size);
@@ -238,6 +240,15 @@ bool fwdInstall(const char *romPath, const char *title, const u8 *icon48, u64 *t
 			iconDone = true;
 		}
 		if(!iconDone) { snprintf(err, errSize, "Vorlage ohne Symbol."); break; }
+		// banner (top screen): the game's picture; if it does not fit, the template's stays
+		for(int i = 0; banner && i < 10; i++)
+		{
+			u8 *e = exefs + i * 16;
+			if(memcmp(e, "banner", 7) != 0) continue;
+			const u32 off = rd32le(e + 8), len = rd32le(e + 12);
+			u8 *slot = exefs + 0x200 + off;
+			if(bannerRebuild(slot, len, banner)) sha256(slot, len, exefs + 0x200 - (i + 1) * 0x20);
+		}
 		sha256(exefs, rd32le(ncch + 0x1A8) * 0x200, ncch + 0x1C0);
 
 		// content and TMD records

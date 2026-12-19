@@ -137,46 +137,28 @@ u8 *boxartLoad(const char *romName, int *w, int *h, bool *fromNet)
 void boxartFree(u8 *px) { stbi_image_free(px); }
 
 // ---------------------------------------------------------------------------------------------
-// the cartridge icon (own design): body, notch, light label with the box art in it
+// pictures made from the box art
 
-static void fill(u8 *img, int x0, int y0, int x1, int y1, u8 r, u8 g, u8 b)
+static void put(u8 *img, int stride, int x, int y, u8 r, u8 g, u8 b, u8 a)
 {
-	for(int y = y0; y <= y1; y++)
-		for(int x = x0; x <= x1; x++)
-		{
-			if(x < 0 || y < 0 || x >= 48 || y >= 48) continue;
-			u8 *p = img + (y * 48 + x) * 4;
-			p[0] = r; p[1] = g; p[2] = b; p[3] = 255;
-		}
+	u8 *p = img + (y * stride + x) * 4;
+	p[0] = r; p[1] = g; p[2] = b; p[3] = a;
 }
 
-void boxartMakeIcon(u8 *icon, const u8 *art, int w, int h)
+static void rect(u8 *img, int stride, int x0, int y0, int x1, int y1, u8 r, u8 g, u8 b)
 {
-	memset(icon, 0, 48 * 48 * 4);
-	// body with rounded corners (outline darker)
-	fill(icon, 4, 3, 43, 45, 38, 33, 92);
-	fill(icon, 5, 4, 42, 44, 83, 74, 183);
-	const int corners[][2] = {{4, 3}, {43, 3}, {4, 45}, {43, 45}};
-	for(int i = 0; i < 4; i++) icon[(corners[i][1] * 48 + corners[i][0]) * 4 + 3] = 0;
-	fill(icon, 12, 3, 35, 6, 60, 52, 137); // notch
-	// label area
-	const int lx0 = 8, ly0 = 10, lx1 = 39, ly1 = 41; // 32 x 32
-	fill(icon, lx0, ly0, lx1, ly1, 238, 237, 254);
-	const int lw = lx1 - lx0 + 1, lh = ly1 - ly0 + 1;
-	if(!art)
-	{
-		// no box art: a play mark
-		for(int y = 0; y < 16; y++)
-			for(int x = 0; x <= (y < 8 ? y : 15 - y) * 2; x++)
-				fill(icon, lx0 + 10 + x, ly0 + 8 + y, lx0 + 10 + x, ly0 + 8 + y, 83, 74, 183);
-		return;
-	}
-	// box art scaled to cover the label (centre crop), box-filtered
-	const float sx = (float)w / lw, sy = (float)h / lh;
+	for(int y = y0; y <= y1; y++)
+		for(int x = x0; x <= x1; x++) put(img, stride, x, y, r, g, b, 255);
+}
+
+// the art scaled to cover dw x dh at (dx, dy), centre crop, box filter
+static void cover(u8 *img, int stride, int dx, int dy, int dw, int dh, const u8 *art, int w, int h)
+{
+	const float sx = (float)w / dw, sy = (float)h / dh;
 	const float s = sx < sy ? sx : sy;
-	const float ox = (w - lw * s) / 2, oy = (h - lh * s) / 2;
-	for(int y = 0; y < lh; y++)
-		for(int x = 0; x < lw; x++)
+	const float ox = (w - dw * s) / 2, oy = (h - dh * s) / 2;
+	for(int y = 0; y < dh; y++)
+		for(int x = 0; x < dw; x++)
 		{
 			const int ax0 = (int)(ox + x * s), ay0 = (int)(oy + y * s);
 			int ax1 = (int)(ox + (x + 1) * s), ay1 = (int)(oy + (y + 1) * s);
@@ -189,6 +171,41 @@ void boxartMakeIcon(u8 *icon, const u8 *art, int w, int h)
 					const u8 *p = art + (yy * w + xx) * 4;
 					r += p[0]; g += p[1]; b += p[2]; cnt++;
 				}
-			if(cnt) fill(icon, lx0 + x, ly0 + y, lx0 + x, ly0 + y, (u8)(r / cnt), (u8)(g / cnt), (u8)(b / cnt));
+			if(cnt) put(img, stride, dx + x, dy + y, (u8)(r / cnt), (u8)(g / cnt), (u8)(b / cnt), 255);
 		}
+}
+
+void boxartMakeIcon(u8 *icon, const u8 *art, int w, int h)
+{
+	memset(icon, 0, 48 * 48 * 4);
+	if(art)
+	{
+		cover(icon, 48, 0, 0, 48, 48, art, w, h); // the box art alone, as large as possible
+		return;
+	}
+	// no box art: a small cartridge with a play mark
+	rect(icon, 48, 6, 3, 41, 45, 38, 33, 92);
+	rect(icon, 48, 7, 4, 40, 44, 83, 74, 183);
+	rect(icon, 48, 13, 3, 34, 6, 60, 52, 137);
+	rect(icon, 48, 10, 11, 37, 41, 238, 237, 254);
+	for(int y = 0; y < 16; y++)
+		for(int x = 0; x <= (y < 8 ? y : 15 - y) * 2; x++) put(icon, 48, 20 + x, 18 + y, 83, 74, 183, 255);
+}
+
+void boxartMakeBanner(u8 *banner, const u8 *art, int w, int h)
+{
+	// 256 x 128, transparent; a large cartridge (own design) with the box art as its label
+	memset(banner, 0, 256 * 128 * 4);
+	const int x0 = 70, x1 = 185, y0 = 2, y1 = 125;
+	rect(banner, 256, x0, y0, x1, y1, 38, 33, 92);                  // outline
+	rect(banner, 256, x0 + 2, y0 + 2, x1 - 2, y1 - 2, 83, 74, 183); // body
+	for(int k = 0; k < 4; k++)                                       // rounded corners
+		for(int j = 0; j < 4 - k; j++)
+		{
+			put(banner, 256, x0 + j, y0 + k, 0, 0, 0, 0); put(banner, 256, x1 - j, y0 + k, 0, 0, 0, 0);
+			put(banner, 256, x0 + j, y1 - k, 0, 0, 0, 0); put(banner, 256, x1 - j, y1 - k, 0, 0, 0, 0);
+		}
+	rect(banner, 256, x0 + 22, y0, x1 - 22, y0 + 8, 60, 52, 137);   // notch
+	rect(banner, 256, x0 + 8, y0 + 16, x1 - 8, y1 - 10, 238, 237, 254);
+	if(art) cover(banner, 256, x0 + 11, y0 + 19, (x1 - 11) - (x0 + 11) + 1, (y1 - 13) - (y0 + 19) + 1, art, w, h);
 }

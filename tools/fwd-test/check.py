@@ -29,6 +29,28 @@ info = c[d + 0xC4:d + 0xC4 + 0x900]; chunks = c[d + 0x9C4:d + 0x9C4 + cnt * 0x30
 if sha(n) != chunks[0x10:0x30]: bad.append('content hash')
 if sha(chunks) != info[4:36]: bad.append('chunk records hash')
 if sha(info) != c[d + 0xA4:d + 0xC4]: bad.append('info records hash')
+def lz11(b):
+    size = b[1] | b[2] << 8 | b[3] << 16; out = bytearray(); i = 4
+    while len(out) < size:
+        fl = b[i]; i += 1
+        for bit in range(7, -1, -1):
+            if len(out) >= size: break
+            if not fl & (1 << bit): out.append(b[i]); i += 1; continue
+            b0 = b[i]
+            if b0 >> 4 == 0: ln = (((b0 & 15) << 4) | (b[i+1] >> 4)) + 0x11; ds = (((b[i+1] & 15) << 8) | b[i+2]) + 1; i += 3
+            elif b0 >> 4 == 1: ln = (((b0 & 15) << 12) | (b[i+1] << 4) | (b[i+2] >> 4)) + 0x111; ds = (((b[i+2] & 15) << 8) | b[i+3]) + 1; i += 4
+            else: ln = (b0 >> 4) + 1; ds = (((b0 & 15) << 8) | b[i+1]) + 1; i += 2
+            for _ in range(ln): out.append(out[-ds])
+    return bytes(out)
+for i in range(10):
+    name, off, size = struct.unpack_from('<8sII', e, i * 16)
+    if name.strip(b'\0') == b'banner':
+        bn = e[0x200 + off:0x200 + off + size]
+        co, = struct.unpack_from('<I', bn, 8); wo, = struct.unpack_from('<I', bn, 0x84)
+        g = lz11(bn[co:wo])
+        print('banner: cgfx %d bytes (compressed %d of slot %d), cwav %s' % (len(g), wo - co, size, bn[wo:wo+4]))
+        if len(g) != 0x1580 + 256 * 128 * 2 or bn[wo:wo+4] != b'CWAV': bad.append('banner')
+        if len(sys.argv) > 2: open(sys.argv[2], 'wb').write(g)
 print('title id %016X' % tid_prog)
 print('OK' if not bad else 'BAD: ' + ', '.join(bad))
 sys.exit(1 if bad else 0)

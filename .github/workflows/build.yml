@@ -74,7 +74,7 @@ jobs:
           sed 's#"sdmc:/3ds/advance_menu/forwarders"#"map"#; s#mkdir("sdmc:/3ds[^)]*);##g' ../../app/source/forwarder.c > forwarder.c
           sed 's#<3ds.h>#"3ds.h"#' ../../app/source/forwarder.h > forwarder.h
           mkdir -p map
-          gcc -O1 -I. -I../../app/source -o harness harness.c forwarder.c ../../app/source/sha256.c
+          gcc -O1 -I. -I../../app/source -o harness harness.c forwarder.c ../../app/source/sha256.c ../../app/source/banner.c
           ./harness
           python3 check.py forwarder_template.cia | head -1
           python3 check.py out.cia

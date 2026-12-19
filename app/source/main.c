@@ -321,6 +321,8 @@ static void homeIcon(Game *g)
 	       fromNet ? "heruntergeladen" : "vorhanden");
 	u8 icon[48 * 48 * 4];
 	boxartMakeIcon(icon, art, w, h);
+	u8 *banner = art ? malloc(256 * 128 * 4) : NULL;
+	if(banner) boxartMakeBanner(banner, art, w, h);
 	if(art) boxartFree(art);
 
 	printf(" Symbol wird installiert...\n");
@@ -329,7 +331,9 @@ static void homeIcon(Game *g)
 	homeTitle(title, sizeof(title), g->file);
 	snprintf(path, sizeof(path), ROM_DIR "/%s", g->file);
 	u64 tid = 0;
-	if(fwdInstall(path, title, icon, &tid, err, sizeof(err)))
+	const bool installed = fwdInstall(path, title, icon, banner, &tid, err, sizeof(err));
+	free(banner);
+	if(installed)
 	{
 		g->fwd = tid;
 		printf("\n \x1b[32mFertig.\x1b[0m Das Symbol liegt auf dem\n HOME-Bildschirm (als Geschenk, bis\n zum ersten Start).\n\n");
