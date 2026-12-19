@@ -11,9 +11,20 @@ bool boxartCached(const char *romName);
 // pictures from the SD, else box art downloaded and icon and banner made from it (icon / banner
 // may be NULL): 1 there, 0 no box art for this game, -1 no connection (or aborted)
 int boxartFetch(const char *romName, u8 *icon, u8 *banner);
+// the same without the SD write: the pictures as one image (BOXART_IMAGE_BYTES: "AMC1", icon at
+// BOXART_ICON_OFF, banner at BOXART_BANNER_OFF, "END1") - shown at once, stored afterwards with
+// boxartStore
+#define BOXART_IMAGE_BYTES (4 + 48 * 48 * 4 + 256 * 128 * 4 + 4)
+#define BOXART_ICON_OFF    4
+#define BOXART_BANNER_OFF  (4 + 48 * 48 * 4)
+int boxartFetchMem(const char *romName, u8 *image);
+bool boxartStore(const char *romName, const u8 *image);
+// a whole file onto the SD in one go (temporary name, then renamed)
+bool boxartWriteWhole(const char *path, const void *data, u32 size);
 void boxartInit(void);
 // stops a running download (on exit)
 void boxartAbort(void);
+void boxartResetAbort(void);
 // closes the network (on exit; after the download thread ended)
 void boxartShutdown(void);
 // the 48x48 RGBA HOME menu icon (the box art; without: a cartridge); art may be NULL

@@ -62,6 +62,7 @@ typedef struct
 	u8 *iconTiled;            // ICON_TILED: GPU data waiting for the main thread
 	bool busy;                // a picture thread works on it
 	bool prepared;            // icon and banner are on the SD (made from the box art)
+	u8 *fresh;                // just downloaded: the pictures in memory until they are on the SD
 } Game;
 
 enum { ICON_NONE = 0, ICON_WORKING, ICON_TILED, ICON_DONE };
@@ -88,6 +89,7 @@ static LightEvent g_picEvent;
 #define PIC_THREADS 2
 static Thread g_picThreads[PIC_THREADS];
 static volatile int g_prepTodo = 0, g_prepDone = 0;
+static volatile bool g_artRestart = false; // the main loop starts the download thread again
 static volatile bool g_picQuit = false;
 static volatile int g_wantSel = 0;
 
@@ -319,16 +321,7 @@ static void writeSmdhFor(const char *dir, u64 tid, const char *file, const Game 
 		fclose(f);
 	}
 	// a plain icon does not replace one with box art (the box art may be gone from the cache)
-	if(!same && (art || !exists))
-	{
-		char tmp[210];
-		snprintf(tmp, sizeof(tmp), "%s.part", path);
-		f = fopen(tmp, "wb");
-		bool ok = f && fwrite(smdh, 1, 0x36C0, f) == 0x36C0;
-		if(f) ok = fclose(f) == 0 && ok;
-		if(ok) { remove(path); ok = rename(tmp, path) == 0; }
-		if(!ok) remove(tmp);
-	}
+	if(!same && (art || !exists)) boxartWriteWhole(path, smdh, 0x36C0);
 	free(smdh);
 	free(old);
 }
@@ -384,19 +377,19 @@ static void syncPlayTime(void)
 	}
 	if(addCount)
 	{
-		f = fopen(path, have || haveCount ? "ab" : "wb");
-		if(f && !haveCount && ftell(f) == 0)
+		// the whole file anew in one go (temporary name, then renamed): an interrupted write
+		// never leaves half an entry (an append would shift every later one)
+		const u32 total = 16 + (haveCount + addCount) * 32;
+		u8 *out = malloc(total);
+		if(out)
 		{
-			u8 head[16];
-			memcpy(head, "3DSLPCPL", 8);
-			wr32le(head + 8, 2);
-			wr32le(head + 12, 32);
-			fwrite(head, 1, 16, f);
-		}
-		if(f)
-		{
-			fwrite(add, 32, addCount, f);
-			fclose(f);
+			memcpy(out, "3DSLPCPL", 8);
+			wr32le(out + 8, 2);
+			wr32le(out + 12, 32);
+			if(haveCount) memcpy(out + 16, have, haveCount * 32);
+			memcpy(out + 16 + haveCount * 32, add, addCount * 32);
+			boxartWriteWhole(path, out, total);
+			free(out);
 		}
 	}
 	free(add);
@@ -437,7 +430,9 @@ static void playText(char *out, size_t size, const Game *g)
 static void artThread(void *arg)
 {
 	(void)arg;
-	while(!g_artQuit)
+	int failures = 0;
+	u8 *image = malloc(BOXART_IMAGE_BYTES);
+	while(!g_artQuit && image)
 	{
 		// the game nearest to the selection first
 		const int sel = g_wantSel;
@@ -450,21 +445,34 @@ static void artThread(void *arg)
 		if(pick < 0) break;
 		Game *g = &g_games[pick];
 		dlog("box art: download game %d (%.30s)", pick, g->name);
-		const int r = boxartFetch(g->base, NULL, NULL); // icon and banner made here, onto the SD
+		const int r = boxartFetchMem(g->base, image);
 		if(r == 1)
 		{
+			failures = 0;
+			// on the screen at once (the picture threads take it from memory), onto the SD after
+			u8 *copy = malloc(BOXART_IMAGE_BYTES);
+			if(copy) memcpy(copy, image, BOXART_IMAGE_BYTES);
 			LightLock_Lock(&g_picLock);
+			g->fresh = copy;
 			g_prepTodo++;
 			g->prepared = true;
 			g_prepDone++;
 			g->art = ART_CACHED;
-			LightLock_Unlock(&g_picLock);
 			g->artChanged = true;
+			LightLock_Unlock(&g_picLock);
+			LightEvent_Signal(&g_picEvent);
+			g_artDone++;
+			boxartStore(g->base, image);
+			LightLock_Lock(&g_picLock);
+			free(g->fresh);
+			g->fresh = NULL;
+			LightLock_Unlock(&g_picLock);
 		}
-		else if(r == 0) g->art = ART_MISSING;
-		else { g_artOffline = true; break; }
-		g_artDone++;
+		else if(r == 0) { g->art = ART_MISSING; g_artDone++; failures = 0; }
+		else if(++failures >= 2 || g_artQuit) { g_artOffline = true; break; } // twice in a row: offline
+		else svcSleepThread(2000000000LL);
 	}
+	free(image);
 	g_artRunning = false;
 }
 
@@ -475,26 +483,55 @@ static void readArtStates(void)
 	for(int i = 0; i < g_count; i++) g_games[i].art = boxartCached(g_games[i].base) ? ART_CACHED : ART_UNKNOWN;
 }
 
-// play time for the dashboard (SD writes): in the background, after the menu is up
+// background chores with SD writes (never the menu): settings of a first start, play time for
+// the dashboard (after the box art downloads, which come first), the debug log about once a second
 static Thread g_choreThread = NULL;
+static volatile bool g_choreQuit = false, g_playTimeDone = false, g_saveSettingsNow = false;
+static void saveSettings(void);
+
 static void choreThread(void *arg)
 {
 	(void)arg;
-	const double t0 = dlogMs();
-	syncPlayTime();
-	dlog("play time for the dashboard: %.0f ms", dlogMs() - t0);
+	bool played = false;
+	while(!g_choreQuit)
+	{
+		if(g_saveSettingsNow) { g_saveSettingsNow = false; saveSettings(); }
+		if(!played && !g_artRunning)
+		{
+			const double t0 = dlogMs();
+			syncPlayTime();
+			dlog("play time for the dashboard: %.0f ms", dlogMs() - t0);
+			played = true;
+			g_playTimeDone = true;
+		}
+		dlogFlush();
+		for(int i = 0; i < 10 && !g_choreQuit; i++) svcSleepThread(100000000LL);
+	}
+	if(g_saveSettingsNow) saveSettings();
+	g_playTimeDone = true;
 }
 
 static void startArtThread(void)
 {
+	if(g_artThread) return;
+	g_artQuit = false;
+	g_artOffline = false;
+	boxartResetAbort();
 	int todo = 0;
 	for(int i = 0; i < g_count; i++)
 		if(g_games[i].art == ART_UNKNOWN) todo++;
 	if(!todo) return;
 	u32 wifi = 0;
-	if(R_FAILED(ACU_GetWifiStatus(&wifi)) || !wifi) { g_artOffline = true; dlog("box art: %d to load, no WiFi", todo); return; }
+	if(R_FAILED(ACU_GetWifiStatus(&wifi)) || !wifi)
+	{
+		static bool told = false;
+		if(!told) dlog("box art: %d to load, no WiFi (tried again every few seconds)", todo);
+		told = true;
+		g_artOffline = true;
+		return;
+	}
 	dlog("box art: %d to load", todo);
-	g_artTodo = todo;
+	g_artTodo = g_artDone + todo;
 	g_artRunning = true;
 	s32 prio = 0x30;
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
@@ -514,7 +551,8 @@ static void stopArtThread(void)
 	if(!g_artThread) return;
 	g_artQuit = true;
 	boxartAbort();
-	if(R_FAILED(threadJoin(g_artThread, 5000000000ULL))) return; // still in a download: left running
+	// (threadJoin gives a timeout as a success code: != 0 is "still running")
+	if(threadJoin(g_artThread, 5000000000ULL) != 0) return; // still in a download: left running
 	threadFree(g_artThread);
 	g_artThread = NULL;
 }
@@ -586,10 +624,28 @@ static bool picWork(void)
 	u8 *icon = wantIcon ? malloc(48 * 48 * 4) : NULL;
 	u8 *banner = slot >= 0 ? malloc(256 * 128 * 4) : NULL;
 	bool art = false;
-	if(g->art == ART_CACHED)
+	LightLock_Lock(&g_picLock);
+	if(g->fresh)
+	{
+		// just downloaded: from memory (it may not be on the SD yet)
+		if(icon) memcpy(icon, g->fresh + BOXART_ICON_OFF, 48 * 48 * 4);
+		if(banner) memcpy(banner, g->fresh + BOXART_BANNER_OFF, 256 * 128 * 4);
+		art = true;
+	}
+	LightLock_Unlock(&g_picLock);
+	if(!art && g->art == ART_CACHED)
 	{
 		if(icon || banner) art = boxartPictures(g->base, icon, banner);
 		else art = boxartPrepare(g->base);
+		if(!art)
+		{
+			// its file was broken (and is removed): the box art is fetched again
+			LightLock_Lock(&g_picLock);
+			g->art = ART_UNKNOWN;
+			if(!g->prepared) { g->prepared = true; g_prepDone++; }
+			LightLock_Unlock(&g_picLock);
+			g_artRestart = true;
+		}
 	}
 	u8 *iconTiled = NULL, *bannerTiled = NULL;
 	if(art && icon && (iconTiled = malloc(uiTexBytes(48, 48)))) uiSwizzle(iconTiled, icon, 48, 48);
@@ -624,12 +680,7 @@ static void picThread(void *arg)
 		if(!picWork())
 		{
 			LightEvent_Clear(&g_picEvent);
-			if(!picWork() && !g_picQuit)
-			{
-				dlog("picture thread waits");
-				LightEvent_Wait(&g_picEvent); // (a wish between the two)
-				dlog("picture thread wakes");
-			}
+			if(!picWork() && !g_picQuit) LightEvent_Wait(&g_picEvent); // (a wish between the two)
 		}
 }
 
@@ -665,7 +716,8 @@ static void stopPicThread(void)
 	for(int t = 0; t < PIC_THREADS; t++)
 		if(g_picThreads[t])
 		{
-			threadJoin(g_picThreads[t], U64_MAX);
+			// signalled again until it ends (another thread may clear the event before it waits)
+			while(threadJoin(g_picThreads[t], 20000000ULL) != 0) LightEvent_Signal(&g_picEvent);
 			threadFree(g_picThreads[t]);
 			g_picThreads[t] = NULL;
 		}
@@ -684,7 +736,7 @@ static void updatePictures(int sel)
 	{
 		Game *g = &g_games[i];
 		const int dist = abs(i - sel);
-		if(g->artChanged && g->iconState != ICON_WORKING)
+		if(g->artChanged && !g->busy)
 		{
 			// new box art: icon and banner again
 			g->artChanged = false;
@@ -693,7 +745,7 @@ static void updatePictures(int sel)
 			g->iconTiled = NULL;
 			g->iconState = ICON_NONE;
 			const int k = slotFor(i);
-			if(k >= 0 && g_slots[k].ready) { free(g_slots[k].tiled); g_slots[k] = (BannerSlot){ -1, false, NULL }; }
+			if(k >= 0) { free(g_slots[k].tiled); g_slots[k] = (BannerSlot){ -1, false, NULL }; }
 			if(i == g_bannerFor) g_bannerFor = -1;
 			wake = true;
 		}
@@ -886,6 +938,27 @@ static bool writeAutoboot(const Game *g)
 	return fclose(f) == 0 && ok;
 }
 
+// all background threads ended (exit / restart): told to stop together, then waited for; the
+// chore thread finishes what it writes (play time, settings, log)
+static void frame(int sel, const Overlay *ov);
+static void stopThreads(int sel, const Overlay *ov)
+{
+	g_choreQuit = true;
+	g_artQuit = true;
+	boxartAbort();
+	g_picQuit = true;
+	LightEvent_Signal(&g_picEvent);
+	stopPicThread();
+	stopArtThread();
+	if(g_choreThread)
+	{
+		while(threadJoin(g_choreThread, 50000000ULL) != 0)
+			if(ov) frame(sel, ov); // (the screen stays alive while it writes)
+		threadFree(g_choreThread);
+		g_choreThread = NULL;
+	}
+}
+
 static void startGame(int sel)
 {
 	const Game *g = &g_games[sel];
@@ -926,8 +999,7 @@ static void startGame(int sel)
 			ov.hint = NULL;
 			frame(sel, &ov);
 			frame(sel, &ov);
-			stopArtThread();
-			if(g_choreThread) threadJoin(g_choreThread, 3000000000ULL); // play time written to the end
+			stopThreads(sel, &ov); // (play time and settings written to the end)
 			svcSleepThread(200000000LL); // the text is seen
 			dlog("--- restart into the game");
 			dlogFlush();
@@ -952,10 +1024,24 @@ static bool makeIcon(int idx, Overlay *ov, char *status, size_t statusSize, char
 	snprintf(ov->text, sizeof(ov->text), "%s%s%s", first, *first ? "\n" : "", L("Boxart wird geladen\xE2\x80\xA6", "Loading box art\xE2\x80\xA6"));
 	frame(idx, ov);
 	frame(idx, ov);
-	const bool had = boxartCached(g->base);
+	// the download thread is at it: it brings this game's box art (no second download)
+	for(int t = 0; t < 60 * 60 && g_artRunning && g->art == ART_UNKNOWN && aptMainLoop(); t++) frame(idx, ov);
+	const bool had = g->art == ART_CACHED;
 	u8 icon[48 * 48 * 4];
 	u8 *banner = malloc(256 * 128 * 4);
-	const bool art = banner && boxartFetch(g->base, icon, banner) == 1;
+	bool art = false;
+	if(banner)
+	{
+		LightLock_Lock(&g_picLock);
+		if(g->fresh)
+		{
+			memcpy(icon, g->fresh + BOXART_ICON_OFF, sizeof(icon));
+			memcpy(banner, g->fresh + BOXART_BANNER_OFF, 256 * 128 * 4);
+			art = true;
+		}
+		LightLock_Unlock(&g_picLock);
+		if(!art) art = boxartFetch(g->base, icon, banner) == 1;
+	}
 	if(!art)
 	{
 		boxartMakeIcon(icon, NULL, 0, 0);
@@ -1089,16 +1175,10 @@ static void saveSettings(void)
 {
 	mkdir("sdmc:/3ds", 0777);
 	mkdir("sdmc:/3ds/advance_menu", 0777);
-	FILE *f = fopen(SETTINGS_PATH ".part", "wb");
-	if(!f) return;
-	const int n = fprintf(f, "language=%s\ncirclePad=%d\ndebugLog=%d\n", g_en ? "en" : "de", g_circlePad ? 1 : 0, g_debugLog ? 1 : 0);
-	const bool ok = fclose(f) == 0 && n > 0;
-	if(ok)
-	{
-		remove(SETTINGS_PATH);
-		rename(SETTINGS_PATH ".part", SETTINGS_PATH);
-	}
-	else remove(SETTINGS_PATH ".part");
+	char text[96];
+	const int n = snprintf(text, sizeof(text), "language=%s\ncirclePad=%d\ndebugLog=%d\n", g_en ? "en" : "de",
+	                       g_circlePad ? 1 : 0, g_debugLog ? 1 : 0);
+	if(n > 0) boxartWriteWhole(SETTINGS_PATH, text, (u32)n);
 }
 
 // speed test: one game's pictures made on each core (to find what is slow)
@@ -1194,7 +1274,7 @@ static void settingsMenu(int sel)
 			else if(item == S_DEBUG) { g_debugLog = !g_debugLog; changed = true; }
 			else if(item == S_ICONS && (down & KEY_A))
 			{
-				if(changed) { saveSettings(); changed = false; }
+				if(changed) { g_saveSettingsNow = true; changed = false; }
 				updateAllIcons(sel);
 			}
 		}
@@ -1233,7 +1313,7 @@ static void settingsMenu(int sel)
 		uiText(L("\xEE\x80\x80 \xC3\x84ndern    \xEE\x80\x81 Zur\xC3\xBC" "ck", "\xEE\x80\x80 Change    \xEE\x80\x81 Back"), SCREEN_BOT_W / 2, 218, 0.45f, C_DIM, UI_CENTRE, 0);
 		uiFrameEnd();
 	}
-	if(changed) saveSettings();
+	if(changed) g_saveSettingsNow = true; // written by the chore thread (SD writes can take seconds)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1249,8 +1329,17 @@ int main(void)
 		gfxExit();
 		return 0;
 	}
+	// a first frame at once (nothing before it touches the SD for writing)
+	uiFrameBegin();
+	uiBeginTop(C_BG_BOT);
+	uiGradient(0, 0, SCREEN_TOP_W, SCREEN_H, C_BG_TOP, C_BG_BOT);
+	uiText("Advance Menu", 14, 8, 0.55f, C_TEXT, UI_LEFT, 0);
+	uiBeginBottom(C_BG_BOT);
+	uiGradient(0, 0, SCREEN_BOT_W, SCREEN_H, C_BG_TOP, C_BG_BOT);
+	uiFrameEnd();
 	amInit();
 	acInit();
+	boxartInit();
 	if(!loadSettings())
 	{
 		// first start: the system's language
@@ -1261,9 +1350,8 @@ int main(void)
 			cfguExit();
 		}
 		g_en = lang != CFG_LANGUAGE_DE;
-		saveSettings();
+		g_saveSettingsNow = true; // written by the chore thread
 	}
-	boxartInit();
 
 	// the default pictures (no box art yet)
 	u8 *px = malloc(256 * 128 * 4);
@@ -1332,6 +1420,24 @@ int main(void)
 		const double now = dlogMs();
 		if(lastFrame && now - lastFrame > 50) dlog("slow frame: %.0f ms", now - lastFrame);
 		lastFrame = now;
+		// box art downloads again: a broken picture file, or the WiFi came later (every ~3 s)
+		static int artCheck = 0;
+		if(++artCheck >= (g_artOffline ? 1800 : 180) || g_artRestart) // offline: every ~30 s
+		{
+			artCheck = 0;
+			if(!g_artRunning && g_artThread)
+			{
+				threadJoin(g_artThread, U64_MAX); // (it has ended)
+				threadFree(g_artThread);
+				g_artThread = NULL;
+			}
+			if(!g_artThread)
+			{
+				bool unknown = false;
+				for(int i = 0; i < g_count && !unknown; i++) unknown = g_games[i].art == ART_UNKNOWN;
+				if(unknown) { g_artRestart = false; startArtThread(); }
+			}
+		}
 		// pictures are changed only here: the previous frame is finished (no texture in use)
 		uiFrameBegin();
 		updatePictures(sel);
@@ -1341,9 +1447,7 @@ int main(void)
 	}
 
 	dlog("--- exit");
-	if(g_choreThread) { threadJoin(g_choreThread, U64_MAX); threadFree(g_choreThread); g_choreThread = NULL; }
-	stopArtThread();
-	stopPicThread();
+	stopThreads(sel, NULL);
 	dlogFlush();
 	if(!g_artThread) boxartShutdown(); // (a download still running keeps it)
 	for(int i = 0; i < g_count; i++) uiPicFree(&g_games[i].icon);

@@ -10,6 +10,7 @@
 extern bool g_debugLog;
 void dlogInit(void);
 void dlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-// to the file (main thread, about once a second, and on exit)
+// to the file (the chore thread about once a second, and on exit - never the menu or the
+// picture/download threads: SD writes can take seconds)
 void dlogFlush(void);
 double dlogMs(void);

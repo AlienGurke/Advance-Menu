@@ -42,10 +42,7 @@ void dlog(const char *fmt, ...)
 	line[n++] = '\n';
 	LightLock_Lock(&g_lock);
 	if(g_len + n <= LOG_BUF) { memcpy(g_buf + g_len, line, n); g_len += n; }
-	const bool full = g_len > LOG_BUF / 2;
 	LightLock_Unlock(&g_lock);
-	// written by the background threads (the menu never waits for the SD); see dlogFlush
-	if(full && svcGetProcessorID() != 0) dlogFlush();
 }
 
 void dlogFlush(void)

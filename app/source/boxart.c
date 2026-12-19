@@ -105,12 +105,15 @@ static volatile bool g_abort = false;
 static bool g_lockReady = false;
 
 
+static LightLock g_writeLock; // set up in boxartInit (before any thread)
+
 void boxartInit(void)
 {
-	if(!g_lockReady) { LightLock_Init(&g_netLock); g_lockReady = true; }
+	if(!g_lockReady) { LightLock_Init(&g_netLock); LightLock_Init(&g_writeLock); g_lockReady = true; }
 }
 
 void boxartAbort(void) { g_abort = true; }
+void boxartResetAbort(void) { g_abort = false; }
 
 static int onProgress(void *p, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d)
 {
@@ -201,40 +204,49 @@ static void pngPath(char *file, size_t size, const char *romName)
 	snprintf(file, size, BOXART_DIR "/%s.png", name);
 }
 
-// a whole file in one go: created at its full size (one allocation), one write
-static bool writeWhole(const char *path, const void *data, u32 size)
+
+static bool sdPath(u16 *w, size_t cap, const char *path, FS_Path *fp)
 {
 	if(strncmp(path, "sdmc:", 5) != 0) return false;
-	static u16 wpath[512];
-	static LightLock lock;
-	static bool ready = false;
-	if(!ready) { LightLock_Init(&lock); ready = true; }
-	LightLock_Lock(&lock);
-	const ssize_t n = utf8_to_utf16(wpath, (const u8 *)path + 5, 511);
-	bool ok = n > 0;
+	const ssize_t n = utf8_to_utf16(w, (const u8 *)path + 5, cap - 1);
+	if(n <= 0 || (size_t)n >= cap) return false;
+	w[n] = 0;
+	*fp = (FS_Path){ PATH_UTF16, (u32)(n + 1) * 2, w };
+	return true;
+}
+
+// a whole file in one go: created at its full size under a temporary name (one allocation, one
+// write), then renamed - an interrupted write never leaves a broken file under the real name
+bool boxartWriteWhole(const char *path, const void *data, u32 size)
+{
+	char tmpName[320];
+	snprintf(tmpName, sizeof(tmpName), "%s.TMP", path);
+	u16 w1[320], w2[340];
+	FS_Path fp, tp;
+	if(!sdPath(w1, 320, path, &fp) || !sdPath(w2, 340, tmpName, &tp)) return false;
+	LightLock_Lock(&g_writeLock);
+	FS_Archive sd;
+	bool ok = R_SUCCEEDED(FSUSER_OpenArchive(&sd, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, "")));
 	if(ok)
 	{
-		wpath[n] = 0;
-		const FS_Path fp = { PATH_UTF16, (u32)(n + 1) * 2, wpath };
-		FS_Archive sd;
-		ok = R_SUCCEEDED(FSUSER_OpenArchive(&sd, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, "")));
+		FSUSER_DeleteFile(sd, tp);
+		Handle h;
+		ok = R_SUCCEEDED(FSUSER_CreateFile(sd, tp, 0, size)) && R_SUCCEEDED(FSUSER_OpenFile(&h, sd, tp, FS_OPEN_WRITE, 0));
+		if(ok)
+		{
+			u32 written = 0;
+			ok = R_SUCCEEDED(FSFILE_Write(h, &written, 0, data, size, FS_WRITE_FLUSH)) && written == size;
+			FSFILE_Close(h);
+		}
 		if(ok)
 		{
 			FSUSER_DeleteFile(sd, fp);
-			Handle h;
-			ok = R_SUCCEEDED(FSUSER_CreateFile(sd, fp, 0, size)) &&
-			     R_SUCCEEDED(FSUSER_OpenFile(&h, sd, fp, FS_OPEN_WRITE, 0));
-			if(ok)
-			{
-				u32 written = 0;
-				ok = R_SUCCEEDED(FSFILE_Write(h, &written, 0, data, size, 0)) && written == size;
-				FSFILE_Close(h);
-			}
-			if(!ok) FSUSER_DeleteFile(sd, fp);
-			FSUSER_CloseArchive(sd);
+			ok = R_SUCCEEDED(FSUSER_RenameFile(sd, tp, sd, fp));
 		}
+		if(!ok) FSUSER_DeleteFile(sd, tp);
+		FSUSER_CloseArchive(sd);
 	}
-	LightLock_Unlock(&lock);
+	LightLock_Unlock(&g_writeLock);
 	return ok;
 }
 
@@ -245,12 +257,46 @@ static bool readCache(const char *romName, u8 *icon, u8 *banner)
 	FILE *f = fopen(file, "rb");
 	if(!f) return false;
 	u8 *buf = malloc(CACHE_BYTES);
-	bool ok = buf && fread(buf, 1, CACHE_BYTES, f) == CACHE_BYTES && memcmp(buf, CACHE_MAGIC, 4) == 0 &&
-	          memcmp(buf + CACHE_BYTES - 4, CACHE_END, 4) == 0;
+	if(!buf) { fclose(f); return false; }
+	const bool ok = fread(buf, 1, CACHE_BYTES, f) == CACHE_BYTES && fgetc(f) == EOF && memcmp(buf, CACHE_MAGIC, 4) == 0 &&
+	                memcmp(buf + CACHE_BYTES - 4, CACHE_END, 4) == 0;
 	fclose(f);
+	if(!ok)
+	{
+		// broken or of an older design: away with it (the game is fetched again)
+		remove(file);
+		dlog("pictures %.40s: file broken or old - removed", romName);
+	}
 	if(ok && icon) memcpy(icon, buf + 4, ICON_BYTES);
 	if(ok && banner) memcpy(banner, buf + 4 + ICON_BYTES, BANNER_BYTES);
 	free(buf);
+	return ok;
+}
+
+// icon and banner from decoded box art into a cache image (CACHE_BYTES)
+static void makeImage(u8 *buf, const u8 *art, int w, int h)
+{
+	memcpy(buf, CACHE_MAGIC, 4);
+	boxartMakeIcon(buf + 4, art, w, h);
+	boxartMakeBanner(buf + 4 + ICON_BYTES, art, w, h);
+	memcpy(buf + CACHE_BYTES - 4, CACHE_END, 4);
+}
+
+bool boxartStore(const char *romName, const u8 *image)
+{
+	static bool dirs = false;
+	if(!dirs)
+	{
+		mkdir("sdmc:/3ds", 0777);
+		mkdir("sdmc:/3ds/advance_menu", 0777);
+		mkdir(CACHE_DIR, 0777);
+		dirs = true;
+	}
+	char file[300];
+	cachePath(file, sizeof(file), romName);
+	const double t0 = dlogMs();
+	const bool ok = boxartWriteWhole(file, image, CACHE_BYTES);
+	dlog("pictures %.40s: written in %.0f ms%s", romName, dlogMs() - t0, ok ? "" : " - FAILED");
 	return ok;
 }
 
@@ -259,19 +305,8 @@ static bool makeCache(const char *romName, const u8 *art, int w, int h, u8 *icon
 {
 	u8 *buf = malloc(CACHE_BYTES);
 	if(!buf) return false;
-	const double t0 = dlogMs();
-	memcpy(buf, CACHE_MAGIC, 4);
-	boxartMakeIcon(buf + 4, art, w, h);
-	boxartMakeBanner(buf + 4 + ICON_BYTES, art, w, h);
-	memcpy(buf + CACHE_BYTES - 4, CACHE_END, 4);
-	const double t1 = dlogMs();
-	mkdir("sdmc:/3ds", 0777);
-	mkdir("sdmc:/3ds/advance_menu", 0777);
-	mkdir(CACHE_DIR, 0777);
-	char file[300];
-	cachePath(file, sizeof(file), romName);
-	const bool written = writeWhole(file, buf, CACHE_BYTES);
-	dlog("pictures %.40s: make %.0f, write %.0f ms%s (%dx%d)", romName, t1 - t0, dlogMs() - t1, written ? "" : " FAILED", w, h);
+	makeImage(buf, art, w, h);
+	boxartStore(romName, buf);
 	if(icon) memcpy(icon, buf + 4, ICON_BYTES);
 	if(banner) memcpy(banner, buf + 4 + ICON_BYTES, BANNER_BYTES);
 	free(buf);
@@ -283,7 +318,7 @@ bool boxartCached(const char *romName)
 	char file[300];
 	struct stat st;
 	cachePath(file, sizeof(file), romName);
-	if(stat(file, &st) == 0) return true;
+	if(stat(file, &st) == 0 && st.st_size == CACHE_BYTES) return true;
 	pngPath(file, sizeof(file), romName);
 	return stat(file, &st) == 0;
 }
@@ -316,9 +351,14 @@ bool boxartPictures(const char *romName, u8 *icon, u8 *banner)
 	return ok;
 }
 
-int boxartFetch(const char *romName, u8 *icon, u8 *banner)
+int boxartFetchMem(const char *romName, u8 *image)
 {
-	if(boxartPictures(romName, icon, banner)) return 1;
+	if(readCache(romName, image + 4, image + 4 + ICON_BYTES))
+	{
+		memcpy(image, CACHE_MAGIC, 4);
+		memcpy(image + CACHE_BYTES - 4, CACHE_END, 4);
+		return 1;
+	}
 	char name[256], enc[768], url[1024];
 	thumbName(name, sizeof(name), romName);
 	urlEncode(enc, sizeof(enc), name);
@@ -330,15 +370,31 @@ int boxartFetch(const char *romName, u8 *icon, u8 *banner)
 		const double t0 = dlogMs();
 		int w, h, n;
 		u8 *art = stbi_load_from_memory(b.data, (int)b.len, &w, &h, &n, 4);
-		dlog("box art %.40s: decode %.0f ms", romName, dlogMs() - t0);
 		if(art)
 		{
-			if(!makeCache(romName, art, w, h, icon, banner)) r = -1;
+			makeImage(image, art, w, h);
 			stbi_image_free(art);
+			dlog("box art %.40s: decoded and made in %.0f ms (%dx%d)", romName, dlogMs() - t0, w, h);
 		}
 		else r = 0; // not a picture
 	}
 	free(b.data);
+	return r;
+}
+
+int boxartFetch(const char *romName, u8 *icon, u8 *banner)
+{
+	if(boxartPictures(romName, icon, banner)) return 1;
+	u8 *image = malloc(CACHE_BYTES);
+	if(!image) return -1;
+	const int r = boxartFetchMem(romName, image);
+	if(r == 1)
+	{
+		boxartStore(romName, image);
+		if(icon) memcpy(icon, image + 4, ICON_BYTES);
+		if(banner) memcpy(banner, image + 4 + ICON_BYTES, BANNER_BYTES);
+	}
+	free(image);
 	return r;
 }
 
