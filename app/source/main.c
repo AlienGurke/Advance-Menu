@@ -560,9 +560,15 @@ static void drawOverlay(const Overlay *ov)
 	uiText(ov->title, SCREEN_BOT_W / 2, 46, 0.6f, ov->colour ? ov->colour : C_TEXT, UI_CENTRE, SCREEN_BOT_W - 48);
 	char buf[384];
 	snprintf(buf, sizeof(buf), "%s", ov->text);
-	float y = 80;
-	for(char *line = strtok(buf, "\n"); line; line = strtok(NULL, "\n"), y += 20)
+	char *line = buf;
+	while(*line == '\n') line++; // (an empty first line)
+	for(float y = 80; line && y < 170; y += 20)
+	{
+		char *nl = strchr(line, '\n');
+		if(nl) *nl = 0;
 		uiText(line, SCREEN_BOT_W / 2, y, 0.48f, C_TEXT, UI_CENTRE, SCREEN_BOT_W - 44);
+		line = nl ? nl + 1 : NULL;
+	}
 	if(ov->hint) uiText(ov->hint, SCREEN_BOT_W / 2, 176, 0.46f, C_DIM, UI_CENTRE, SCREEN_BOT_W - 44);
 }
 
@@ -593,6 +599,7 @@ static void drawBottom(int sel, const Overlay *ov)
 		snprintf(t, sizeof(t), "%d / %d", sel + 1, g_count);
 		uiText(t, SCREEN_BOT_W / 2, 150, 0.45f, C_DIM, UI_CENTRE, 0);
 	}
+	if(g_count) uiText("SELECT  Alle HOME-Symbole aktualisieren", SCREEN_BOT_W / 2, 192, 0.4f, C_DIM, UI_CENTRE, 0);
 	uiRect(0, 212, SCREEN_BOT_W, 28, C_BAR);
 	uiText(g_count ? "\xEE\x80\x80 Starten    \xEE\x80\x83 HOME-Symbol    START Beenden" : "START Beenden",
 	       SCREEN_BOT_W / 2, 218, 0.45f, C_DIM, UI_CENTRE, SCREEN_BOT_W - 12);
@@ -709,6 +716,40 @@ static void startGame(int sel)
 // ---------------------------------------------------------------------------------------------
 // HOME menu icon
 
+// box art, icon and banner, then installs (or installs over) the HOME menu icon; the overlay
+// shows each step below its text
+static bool makeIcon(int idx, Overlay *ov, char *status, size_t statusSize, char *err, size_t errSize)
+{
+	Game *g = &g_games[idx];
+	char first[sizeof(ov->text)];
+	snprintf(first, sizeof(first), "%s", ov->text);
+	snprintf(ov->text, sizeof(ov->text), "%s%sBoxart wird geladen\xE2\x80\xA6", first, *first ? "\n" : "");
+	frame(idx, ov);
+	frame(idx, ov);
+	int w = 0, h = 0;
+	bool fromNet = false;
+	u8 *art = boxartLoad(g->base, &w, &h, &fromNet);
+	if(art && g->art != ART_CACHED) { g->art = ART_CACHED; g->artChanged = true; }
+	u8 icon[48 * 48 * 4];
+	if(!(art && boxartIcon(g->base, icon))) boxartMakeIcon(icon, art, w, h);
+	u8 *banner = art ? malloc(256 * 128 * 4) : NULL;
+	if(banner) boxartMakeBanner(banner, art, w, h);
+	if(art) boxartFree(art);
+	snprintf(status, statusSize, "%s", art ? "" : "Keine Boxart gefunden - Symbol ohne Bild.");
+
+	snprintf(ov->text, sizeof(ov->text), "%s%sSymbol wird installiert\xE2\x80\xA6", first, *first ? "\n" : "");
+	frame(idx, ov);
+	frame(idx, ov);
+	char path[300];
+	snprintf(path, sizeof(path), ROM_DIR "/%s", g->file);
+	u64 tid = 0;
+	const bool ok = fwdInstall(path, g->name, icon, banner, &tid, err, errSize);
+	free(banner);
+	if(ok) g->fwd = tid;
+	snprintf(ov->text, sizeof(ov->text), "%s", first);
+	return ok;
+}
+
 static void homeIcon(int sel)
 {
 	Game *g = &g_games[sel];
@@ -716,6 +757,7 @@ static void homeIcon(int sel)
 	char err[128] = "";
 	ov.title = g->name;
 	ov.colour = C_YELLOW;
+	ov.text[0] = 0;
 	if(g->fwd)
 	{
 		snprintf(ov.text, sizeof(ov.text), "Symbol vom HOME-Bildschirm entfernen?\n\nROM und Spielstand bleiben.");
@@ -732,35 +774,13 @@ static void homeIcon(int sel)
 		return;
 	}
 
-	snprintf(ov.text, sizeof(ov.text), "Boxart wird geladen\xE2\x80\xA6");
-	ov.hint = NULL;
-	frame(sel, &ov);
-	frame(sel, &ov);
-	int w = 0, h = 0;
-	bool fromNet = false;
-	u8 *art = boxartLoad(g->base, &w, &h, &fromNet);
-	if(art && g->art != ART_CACHED) { g->art = ART_CACHED; g->artChanged = true; }
-	u8 icon[48 * 48 * 4];
-	if(!(art && boxartIcon(g->base, icon))) boxartMakeIcon(icon, art, w, h);
-	u8 *banner = art ? malloc(256 * 128 * 4) : NULL;
-	if(banner) boxartMakeBanner(banner, art, w, h);
-	if(art) boxartFree(art);
-
-	snprintf(ov.text, sizeof(ov.text), "%s\nSymbol wird installiert\xE2\x80\xA6",
-	         art ? "Boxart: ja" : "Keine Boxart gefunden - Symbol ohne Bild.");
-	frame(sel, &ov);
-	frame(sel, &ov);
-	char path[300];
-	snprintf(path, sizeof(path), ROM_DIR "/%s", g->file);
-	u64 tid = 0;
-	const bool installed = fwdInstall(path, g->name, icon, banner, &tid, err, sizeof(err));
-	free(banner);
+	char status[96];
+	const bool installed = makeIcon(sel, &ov, status, sizeof(status), err, sizeof(err));
 	if(installed)
 	{
-		g->fwd = tid;
 		ov.title = "Fertig";
 		ov.colour = C_GREEN;
-		snprintf(ov.text, sizeof(ov.text), "Das Symbol liegt auf dem HOME-Bildschirm\n(als Geschenk, bis zum ersten Start).\n\nStarten: Symbol antippen, \xEE\x80\x82 halten.");
+		snprintf(ov.text, sizeof(ov.text), "%s\nDas Symbol liegt auf dem HOME-Bildschirm\n(als Geschenk, bis zum ersten Start).\n\nStarten: Symbol antippen, \xEE\x80\x82 halten.", status);
 	}
 	else
 	{
@@ -768,6 +788,45 @@ static void homeIcon(int sel)
 		ov.colour = C_RED;
 		snprintf(ov.text, sizeof(ov.text), "%s", err);
 	}
+	ov.hint = "\xEE\x80\x80 Weiter";
+	dialog(sel, &ov);
+}
+
+// all HOME menu icons made again (picture and sound as they are now): installed over the old
+// ones, which keep their places
+static void updateAllIcons(int sel)
+{
+	Overlay ov = { 0 };
+	int n = 0;
+	for(int i = 0; i < g_count; i++) n += g_games[i].fwd != 0;
+	ov.title = "HOME-Symbole aktualisieren";
+	ov.colour = C_YELLOW;
+	if(!n)
+	{
+		snprintf(ov.text, sizeof(ov.text), "Noch keine Spiele auf dem HOME-Bildschirm.\n\n\xEE\x80\x83 legt eins dorthin.");
+		ov.hint = "\xEE\x80\x80 Weiter";
+		dialog(sel, &ov);
+		return;
+	}
+	snprintf(ov.text, sizeof(ov.text), "%d %s mit aktuellem Bild und Ton\nneu erstellen?\n\nSie bleiben an ihrem Platz.", n, n == 1 ? "Symbol" : "Symbole");
+	ov.hint = "\xEE\x80\x80 Aktualisieren    \xEE\x80\x81 Abbrechen";
+	if(!(dialog(sel, &ov) & KEY_A)) return;
+	int done = 0, failed = 0;
+	char err[128] = "", status[96];
+	for(int i = 0; i < g_count && aptMainLoop(); i++)
+	{
+		if(!g_games[i].fwd) continue;
+		ov.title = g_games[i].name;
+		ov.colour = C_YELLOW;
+		ov.hint = NULL;
+		snprintf(ov.text, sizeof(ov.text), "%d von %d", done + failed + 1, n);
+		if(makeIcon(i, &ov, status, sizeof(status), err, sizeof(err))) done++;
+		else failed++;
+	}
+	ov.title = failed ? "Nicht alle aktualisiert" : "Fertig";
+	ov.colour = failed ? C_RED : C_GREEN;
+	if(failed) snprintf(ov.text, sizeof(ov.text), "%d aktualisiert, %d fehlgeschlagen.\n\n%s", done, failed, err);
+	else snprintf(ov.text, sizeof(ov.text), "%d %s aktualisiert.", done, done == 1 ? "Symbol" : "Symbole");
 	ov.hint = "\xEE\x80\x80 Weiter";
 	dialog(sel, &ov);
 }
@@ -835,6 +894,7 @@ int main(void)
 			if(sel != old) stable = 0;
 			if(down & KEY_A) startGame(sel);
 			if(down & KEY_Y) homeIcon(sel);
+			if(down & KEY_SELECT) updateAllIcons(sel);
 		}
 		stable++;
 		g_scroll += (sel - g_scroll) * 0.35f;

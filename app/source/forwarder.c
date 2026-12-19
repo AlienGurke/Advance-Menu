@@ -224,6 +224,20 @@ bool fwdInstall(const char *romPath, const char *title, const u8 *icon48, const 
 		wr64be(cia + tik + tikSig + 0x9C, tid);
 		u8 *d = cia + tmd + tmdSig;
 		wr64be(d + 0x4C, tid);
+		// already installed: installed over it with the next version - the HOME menu keeps its
+		// place and reads the icon again (it does that only for a new version)
+		bool update = false;
+		if(titleInstalled(tid))
+		{
+			AM_TitleEntry te;
+			if(R_SUCCEEDED(AM_GetTitleInfo(MEDIATYPE_SD, 1, (u64 *)&tid, &te)) && te.version < 0xFFF0)
+			{
+				const u16 v = (u16)(te.version + 1);
+				d[0x9C] = (u8)(v >> 8); d[0x9D] = (u8)v;                                  // TMD
+				cia[tik + tikSig + 0xA6] = (u8)(v >> 8); cia[tik + tikSig + 0xA7] = (u8)v; // ticket
+				update = true;
+			}
+		}
 		u8 *ncch = cia + cont;
 		wr64le(ncch + 0x108, tid);
 		wr64le(ncch + 0x118, tid);
@@ -282,20 +296,33 @@ bool fwdInstall(const char *romPath, const char *title, const u8 *icon48, const 
 			snprintf(err, errSize, "Konnte %s nicht schreiben.", map);
 			break;
 		}
-		if(titleInstalled(tid)) AM_DeleteTitle(MEDIATYPE_SD, tid);
+		if(titleInstalled(tid) && !update) AM_DeleteTitle(MEDIATYPE_SD, tid);
 
-		Handle h;
-		Result r = AM_StartCiaInstall(MEDIATYPE_SD, &h);
-		if(R_FAILED(r)) { snprintf(err, errSize, "Installieren fehlgeschlagen (%08lX).", r); break; }
-		u32 written = 0;
-		r = FSFILE_Write(h, &written, 0, cia, size, FS_WRITE_FLUSH);
-		if(R_FAILED(r) || written != size)
+		Result r = 0;
+		for(int attempt = 0; attempt < 2; attempt++)
 		{
-			AM_CancelCIAInstall(h);
-			snprintf(err, errSize, "Schreiben fehlgeschlagen (%08lX).", r);
-			break;
+			if(attempt == 1)
+			{
+				// installing over it did not work: the old one goes, then the new one as version 0
+				if(!update) break;
+				AM_DeleteTitle(MEDIATYPE_SD, tid);
+				d[0x9C] = d[0x9D] = 0;
+				cia[tik + tikSig + 0xA6] = cia[tik + tikSig + 0xA7] = 0;
+			}
+			Handle h;
+			r = AM_StartCiaInstall(MEDIATYPE_SD, &h);
+			if(R_FAILED(r)) continue;
+			u32 written = 0;
+			r = FSFILE_Write(h, &written, 0, cia, size, FS_WRITE_FLUSH);
+			if(R_FAILED(r) || written != size)
+			{
+				AM_CancelCIAInstall(h);
+				if(R_SUCCEEDED(r)) r = -1;
+				continue;
+			}
+			r = AM_FinishCiaInstall(h);
+			if(R_SUCCEEDED(r)) break;
 		}
-		r = AM_FinishCiaInstall(h);
 		if(R_FAILED(r)) { snprintf(err, errSize, "Installieren fehlgeschlagen (%08lX).", r); break; }
 		*tidOut = tid;
 		ok = true;
