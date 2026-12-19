@@ -12,6 +12,9 @@
 #include <sys/stat.h>
 
 #include "ui.h"
+#include "lang.h"
+
+bool g_en = false;
 
 #define MAP_DIR       "sdmc:/3ds/advance_menu/forwarders"
 #define ICON_DIR      "sdmc:/3ds/advance_menu/icons"
@@ -115,7 +118,7 @@ static void showError(const char *title, const char *text)
 	{
 		hidScanInput();
 		if(hidKeysDown() & (KEY_B | KEY_A | KEY_START)) break;
-		frame(title, C_RED, text, "\xEE\x80\x81 Zur\xC3\xBC" "ck zum HOME-Men\xC3\xBC");
+		frame(title, C_RED, text, L("\xEE\x80\x81 Zur\xC3\xBC" "ck zum HOME-Men\xC3\xBC", "\xEE\x80\x81 Back to the HOME Menu"));
 	}
 }
 
@@ -129,6 +132,22 @@ static void finish(void)
 int main(void)
 {
 	gfxInitDefault();
+	// language: the app's setting, else the system's
+	FILE *sf = fopen("sdmc:/3ds/advance_menu/settings.ini", "rb");
+	if(sf)
+	{
+		char line[64];
+		while(fgets(line, sizeof(line), sf))
+			if(strncmp(line, "language=", 9) == 0) g_en = strncmp(line + 9, "en", 2) == 0;
+		fclose(sf);
+	}
+	else if(R_SUCCEEDED(cfguInit()))
+	{
+		u8 lang = CFG_LANGUAGE_DE;
+		CFGU_GetSystemLanguage(&lang);
+		g_en = lang != CFG_LANGUAGE_DE;
+		cfguExit();
+	}
 	g_ui = uiInit();
 	if(!g_ui)
 	{
@@ -159,7 +178,8 @@ int main(void)
 
 	if(!ok)
 	{
-		showError("Das Spiel fehlt", "Liegt das ROM noch in /roms/gba/?\nSonst das Symbol im Advance Menu\nneu anlegen.");
+		showError(L("Das Spiel fehlt", "The game is missing"), L("Liegt das ROM noch in /roms/gba/?\nSonst das Symbol im Advance Menu\nneu anlegen.",
+		                                                          "Is the ROM still in /roms/gba/?\nElse make the icon again\nin Advance Menu."));
 		finish();
 		return 0;
 	}
@@ -170,7 +190,7 @@ int main(void)
 	const size_t len = strlen(rom);
 	if(!f || fwrite(rom, 1, len, f) != len || fclose(f) != 0)
 	{
-		showError("Fehler", "autoboot.txt konnte nicht\ngeschrieben werden.");
+		showError(L("Fehler", "Error"), L("autoboot.txt konnte nicht\ngeschrieben werden.", "Could not write autoboot.txt."));
 		finish();
 		return 0;
 	}
@@ -182,15 +202,16 @@ int main(void)
 		if(hidKeysDown() & KEY_B) break;
 		if(hidKeysHeld() & KEY_X)
 		{
-			frame("Neustart\xE2\x80\xA6", C_ACCENT, "\xEE\x80\x82 weiter halten.", NULL);
-			frame("Neustart\xE2\x80\xA6", C_ACCENT, "\xEE\x80\x82 weiter halten.", NULL);
+			for(int i = 0; i < 2; i++)
+				frame(L("Neustart\xE2\x80\xA6", "Restarting\xE2\x80\xA6"), C_ACCENT, L("\xEE\x80\x82 weiter halten.", "Keep holding \xEE\x80\x82."), NULL);
 			svcSleepThread(200000000LL);
 			APT_HardwareResetAsync();
 			for(;;) svcSleepThread(1000000000LL);
 		}
-		frame("\xEE\x80\x82 gedr\xC3\xBC" "ckt halten", C_YELLOW,
-		      "Der 3DS startet neu und das Spiel l\xC3\xA4uft.\n\nHalte \xEE\x80\x82, bis das Spiel erscheint.",
-		      "\xEE\x80\x81 Abbrechen");
+		frame(L("\xEE\x80\x82 gedr\xC3\xBC" "ckt halten", "Hold \xEE\x80\x82"), C_YELLOW,
+		      L("Der 3DS startet neu und das Spiel l\xC3\xA4uft.\n\nHalte \xEE\x80\x82, bis das Spiel erscheint.",
+		        "The 3DS restarts into the game.\n\nKeep holding \xEE\x80\x82 until the game shows."),
+		      L("\xEE\x80\x81 Abbrechen", "\xEE\x80\x81 Cancel"));
 	}
 
 	remove(AUTOBOOT_PATH); // cancelled: the FIRM list must not be skipped next time

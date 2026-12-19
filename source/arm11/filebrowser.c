@@ -143,12 +143,15 @@ static void shownName(char *out, u32 outSize, const char *name, bool isFile)
 	if(o == 0) safeStrcpy(out, name, outSize);
 }
 
+extern bool g_amEnglish;
+
 static void showDirList(const DirList *const dList, u32 start)
 {
 	// Clear screen.
 	ee_printf("\x1b[2J");
-	ee_printf("\x1b[1;H\x1b[36;1m Advance Menu\x1b[37;1m  %lu %s", dList->num, dList->num == 1 ? "Spiel" : "Spiele");
-	ee_printf("\x1b[%lu;H\x1b[37m A Starten   B Ordner hoch", (u32)(LIST_TOP + SCREEN_ROWS + 1));  // row 24
+	ee_printf("\x1b[1;H\x1b[36;1m Advance Menu\x1b[37;1m  %lu %s", dList->num, g_amEnglish ? (dList->num == 1 ? "game" : "games") : (dList->num == 1 ? "Spiel" : "Spiele"));
+	ee_printf("\x1b[%lu;H\x1b[37m %s", (u32)(LIST_TOP + SCREEN_ROWS + 1),
+	          g_amEnglish ? "A Start   B Folder up" : "A Starten   B Ordner hoch");  // row 24
 
 	const u32 listLength = (dList->num - start > SCREEN_ROWS ? start + SCREEN_ROWS : dList->num);
 	for(u32 i = start; i < listLength; i++)

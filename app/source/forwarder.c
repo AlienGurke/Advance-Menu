@@ -7,6 +7,9 @@
 // Copyright (C) 2026 AlienGurke. GPL-3.0-or-later.
 
 #include "forwarder.h"
+#include "lang.h"
+
+bool g_en = false;
 #include "banner.h"
 #include "sha256.h"
 
@@ -199,7 +202,7 @@ bool fwdInstall(const char *romPath, const char *title, const u8 *icon48, const 
 {
 	const u32 size = forwarder_template_bin_size;
 	u8 *cia = malloc(size);
-	if(!cia) { snprintf(err, errSize, "Kein Speicher frei."); return false; }
+	if(!cia) { snprintf(err, errSize, L("Kein Speicher frei.", "Out of memory.")); return false; }
 	memcpy(cia, forwarder_template_bin, size);
 
 	bool ok = false;
@@ -213,12 +216,12 @@ bool fwdInstall(const char *romPath, const char *title, const u8 *icon48, const 
 		const u32 tikSig = sigHeaderSize(rd32be(cia + tik)), tmdSig = sigHeaderSize(rd32be(cia + tmd));
 		if(!tikSig || !tmdSig || cont + contSz > size || memcmp(cia + cont + 0x100, "NCCH", 4) != 0)
 		{
-			snprintf(err, errSize, "Vorlage ist besch\x84" "digt.");
+			snprintf(err, errSize, L("Vorlage ist besch\xC3\xA4" "digt.", "The template is damaged."));
 			break;
 		}
 
 		const u64 tid = pickTid(romPath);
-		if(!tid) { snprintf(err, errSize, "Keine freie Title-ID mehr."); break; }
+		if(!tid) { snprintf(err, errSize, L("Keine freie Title-ID mehr.", "No free title ID left.")); break; }
 
 		// title ID
 		wr64be(cia + tik + tikSig + 0x9C, tid);
@@ -262,7 +265,7 @@ bool fwdInstall(const char *romPath, const char *title, const u8 *icon48, const 
 			if(metaSz >= 0x400 + 0x36C0) memcpy(cia + meta + 0x400, smdh, 0x36C0);
 			iconDone = true;
 		}
-		if(!iconDone) { snprintf(err, errSize, "Vorlage ohne Symbol."); break; }
+		if(!iconDone) { snprintf(err, errSize, L("Vorlage ohne Symbol.", "The template has no icon.")); break; }
 		// banner (top screen): the game's picture; if it does not fit, the template's stays
 		for(int i = 0; i < 10; i++)
 		{
@@ -293,7 +296,7 @@ bool fwdInstall(const char *romPath, const char *title, const u8 *icon48, const 
 		FILE *f = fopen(map, "wb");
 		if(!f || fwrite(romPath, 1, strlen(romPath), f) != strlen(romPath) || fclose(f) != 0)
 		{
-			snprintf(err, errSize, "Konnte %s nicht schreiben.", map);
+			snprintf(err, errSize, L("Konnte %s nicht schreiben.", "Could not write %s."), map);
 			break;
 		}
 		if(titleInstalled(tid) && !update) AM_DeleteTitle(MEDIATYPE_SD, tid);
@@ -323,7 +326,7 @@ bool fwdInstall(const char *romPath, const char *title, const u8 *icon48, const 
 			r = AM_FinishCiaInstall(h);
 			if(R_SUCCEEDED(r)) break;
 		}
-		if(R_FAILED(r)) { snprintf(err, errSize, "Installieren fehlgeschlagen (%08lX).", (unsigned long)r); break; }
+		if(R_FAILED(r)) { snprintf(err, errSize, L("Installieren fehlgeschlagen (%08lX).", "Install failed (%08lX)."), (unsigned long)r); break; }
 		*tidOut = tid;
 		ok = true;
 	} while(0);
@@ -337,7 +340,7 @@ bool fwdRemove(u64 tid, char *err, size_t errSize)
 	const Result r = AM_DeleteTitle(MEDIATYPE_SD, tid);
 	if(R_FAILED(r) && titleInstalled(tid))
 	{
-		snprintf(err, errSize, "Entfernen fehlgeschlagen (%08lX).", (unsigned long)r);
+		snprintf(err, errSize, L("Entfernen fehlgeschlagen (%08lX).", "Removing failed (%08lX)."), (unsigned long)r);
 		return false;
 	}
 	char map[96];

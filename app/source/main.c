@@ -17,6 +17,7 @@
 #include "boxart.h"
 #include "forwarder.h"
 #include "ui.h"
+#include "lang.h"
 
 #define ROM_DIR       "sdmc:/roms/gba"
 #define OAF_DIR       "sdmc:/3ds/open_agb_firm"
@@ -394,14 +395,15 @@ static void syncPlayTime(void)
 
 static void playText(char *out, size_t size, const Game *g)
 {
-	if(!g->lastDay && !g->playSecs) { snprintf(out, size, "Noch nicht gespielt"); return; }
+	if(!g->lastDay && !g->playSecs) { snprintf(out, size, "%s", L("Noch nicht gespielt", "Not played yet")); return; }
 	char t[48];
 	const u32 min = (g->playSecs + 30) / 60;
-	if(min < 60) snprintf(t, sizeof(t), "%lu Min.", (unsigned long)min);
-	else snprintf(t, sizeof(t), "%lu Std. %lu Min.", (unsigned long)(min / 60), (unsigned long)(min % 60));
+	if(min < 60) snprintf(t, sizeof(t), L("%lu Min.", "%lu min"), (unsigned long)min);
+	else snprintf(t, sizeof(t), L("%lu Std. %lu Min.", "%lu h %lu min"), (unsigned long)(min / 60), (unsigned long)(min % 60));
 	int y, m, d;
 	dayToDate((s32)g->lastDay - 1, &y, &m, &d);
-	snprintf(out, size, "Gespielt: %s  \xC2\xB7  Zuletzt: %02d.%02d.%04d", t, d, m, y);
+	if(g_en) snprintf(out, size, "Played: %s  \xC2\xB7  Last: %04d-%02d-%02d", t, y, m, d);
+	else snprintf(out, size, "Gespielt: %s  \xC2\xB7  Zuletzt: %02d.%02d.%04d", t, d, m, y);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -523,15 +525,15 @@ static void drawTop(int sel)
 	uiGradient(0, 0, SCREEN_TOP_W, SCREEN_H, C_BG_TOP, C_BG_BOT);
 	uiText("Advance Menu", 14, 8, 0.55f, C_TEXT, UI_LEFT, 0);
 	char t[128];
-	snprintf(t, sizeof(t), "%d %s", g_count, g_count == 1 ? "Spiel" : "Spiele");
+	snprintf(t, sizeof(t), "%d %s", g_count, g_count == 1 ? L("Spiel", "game") : L("Spiele", "games"));
 	uiText(t, SCREEN_TOP_W - 14, 10, 0.45f, C_DIM, UI_RIGHT, 0);
 	uiRect(14, 30, SCREEN_TOP_W - 28, 1, C2D_Color32(0x8C, 0x7C, 0xF0, 0x60));
 
 	if(g_count == 0)
 	{
-		uiText("Keine Spiele gefunden.", SCREEN_TOP_W / 2, 92, 0.65f, C_TEXT, UI_CENTRE, 0);
-		uiText("Lege GBA-ROMs (.gba) in den Ordner", SCREEN_TOP_W / 2, 126, 0.5f, C_DIM, UI_CENTRE, 0);
-		uiText("/roms/gba/ auf der SD-Karte.", SCREEN_TOP_W / 2, 146, 0.5f, C_YELLOW, UI_CENTRE, 0);
+		uiText(L("Keine Spiele gefunden.", "No games found."), SCREEN_TOP_W / 2, 92, 0.65f, C_TEXT, UI_CENTRE, 0);
+		uiText(L("Lege GBA-ROMs (.gba) in den Ordner", "Put GBA ROMs (.gba) in the folder"), SCREEN_TOP_W / 2, 126, 0.5f, C_DIM, UI_CENTRE, 0);
+		uiText(L("/roms/gba/ auf der SD-Karte.", "/roms/gba/ on the SD card."), SCREEN_TOP_W / 2, 146, 0.5f, C_YELLOW, UI_CENTRE, 0);
 		return;
 	}
 	const Game *g = &g_games[sel];
@@ -543,9 +545,9 @@ static void drawTop(int sel)
 	if(g->fwd)
 	{
 		// opaque: uiRound's parts overlap (see-through colours would show darker circles)
-		const float w = uiTextWidth("Auf dem HOME-Bildschirm", 0.42f) + 36;
+		const float w = uiTextWidth(L("Auf dem HOME-Bildschirm", "On the HOME Menu"), 0.42f) + 36;
 		uiRound((SCREEN_TOP_W - w) / 2, 212, w, 20, 10, C2D_Color32(0x24, 0x40, 0x36, 0xFF));
-		uiText("Auf dem HOME-Bildschirm", SCREEN_TOP_W / 2, 214, 0.42f, C_GREEN, UI_CENTRE, 0);
+		uiText(L("Auf dem HOME-Bildschirm", "On the HOME Menu"), SCREEN_TOP_W / 2, 214, 0.42f, C_GREEN, UI_CENTRE, 0);
 	}
 	if(g_artRunning)
 	{
@@ -600,10 +602,10 @@ static void drawBottom(int sel, const Overlay *ov)
 		snprintf(t, sizeof(t), "%d / %d", sel + 1, g_count);
 		uiText(t, SCREEN_BOT_W / 2, 150, 0.45f, C_DIM, UI_CENTRE, 0);
 	}
-	if(g_count) uiText("SELECT  Alle HOME-Symbole aktualisieren", SCREEN_BOT_W / 2, 192, 0.4f, C_DIM, UI_CENTRE, 0);
 	uiRect(0, 212, SCREEN_BOT_W, 28, C_BAR);
-	uiText(g_count ? "\xEE\x80\x80 Starten    \xEE\x80\x83 HOME-Symbol    START Beenden" : "START Beenden",
-	       SCREEN_BOT_W / 2, 218, 0.45f, C_DIM, UI_CENTRE, SCREEN_BOT_W - 12);
+	uiText(g_count ? L("\xEE\x80\x80 Starten   \xEE\x80\x83 HOME-Symbol   SELECT Einstellungen", "\xEE\x80\x80 Start   \xEE\x80\x83 HOME icon   SELECT Settings")
+	                : L("SELECT Einstellungen   START Beenden", "SELECT Settings   START Quit"),
+	       SCREEN_BOT_W / 2, 219, 0.4f, C_DIM, UI_CENTRE, SCREEN_BOT_W - 12);
 	if(ov) drawOverlay(ov);
 }
 
@@ -672,35 +674,36 @@ static void startGame(int sel)
 	char payload[256];
 	if(!findPayload(payload, sizeof(payload)))
 	{
-		ov.title = "Advance Menu (FIRM) fehlt";
+		ov.title = L("Advance Menu (FIRM) fehlt", "Advance Menu (FIRM) missing");
 		ov.colour = C_RED;
-		snprintf(ov.text, sizeof(ov.text), "Lege x_advance_menu.firm in den Ordner\n/luma/payloads/ auf der SD-Karte.");
-		ov.hint = "\xEE\x80\x81 Zur\xC3\xBC" "ck";
+		snprintf(ov.text, sizeof(ov.text), "%s", L("Lege x_advance_menu.firm in den Ordner\n/luma/payloads/ auf der SD-Karte.", "Put x_advance_menu.firm in the folder\n/luma/payloads/ on the SD card."));
+		ov.hint = L("\xEE\x80\x81 Zur\xC3\xBC" "ck", "\xEE\x80\x81 Back");
 		dialog(sel, &ov);
 		return;
 	}
 	if(!writeAutoboot(g))
 	{
-		ov.title = "Fehler";
+		ov.title = L("Fehler", "Error");
 		ov.colour = C_RED;
-		snprintf(ov.text, sizeof(ov.text), "autoboot.txt konnte nicht\ngeschrieben werden.");
-		ov.hint = "\xEE\x80\x81 Zur\xC3\xBC" "ck";
+		snprintf(ov.text, sizeof(ov.text), "%s", L("autoboot.txt konnte nicht\ngeschrieben werden.", "Could not write autoboot.txt."));
+		ov.hint = L("\xEE\x80\x81 Zur\xC3\xBC" "ck", "\xEE\x80\x81 Back");
 		dialog(sel, &ov);
 		return;
 	}
 	ov.title = g->name;
 	ov.colour = C_YELLOW;
-	snprintf(ov.text, sizeof(ov.text), "\xEE\x80\x82 gedr\xC3\xBC" "ckt halten:\nDer 3DS startet neu und das Spiel l\xC3\xA4uft.\n\nHalte \xEE\x80\x82, bis das Spiel erscheint.");
-	ov.hint = "\xEE\x80\x81 Abbrechen";
+	snprintf(ov.text, sizeof(ov.text), "%s", L("\xEE\x80\x82 gedr\xC3\xBC" "ckt halten:\nDer 3DS startet neu und das Spiel l\xC3\xA4uft.\n\nHalte \xEE\x80\x82, bis das Spiel erscheint.",
+	                                           "Hold \xEE\x80\x82:\nThe 3DS restarts into the game.\n\nKeep holding \xEE\x80\x82 until the game shows."));
+	ov.hint = L("\xEE\x80\x81 Abbrechen", "\xEE\x80\x81 Cancel");
 	while(aptMainLoop())
 	{
 		hidScanInput();
 		if(hidKeysDown() & KEY_B) break;
 		if(hidKeysHeld() & KEY_X)
 		{
-			ov.title = "Neustart\xE2\x80\xA6";
+			ov.title = L("Neustart\xE2\x80\xA6", "Restarting\xE2\x80\xA6");
 			ov.colour = C_ACCENT;
-			snprintf(ov.text, sizeof(ov.text), "\xEE\x80\x82 weiter halten.");
+			snprintf(ov.text, sizeof(ov.text), "%s", L("\xEE\x80\x82 weiter halten.", "Keep holding \xEE\x80\x82."));
 			ov.hint = NULL;
 			frame(sel, &ov);
 			frame(sel, &ov);
@@ -724,7 +727,7 @@ static bool makeIcon(int idx, Overlay *ov, char *status, size_t statusSize, char
 	Game *g = &g_games[idx];
 	char first[sizeof(ov->text)];
 	snprintf(first, sizeof(first), "%s", ov->text);
-	snprintf(ov->text, sizeof(ov->text), "%s%sBoxart wird geladen\xE2\x80\xA6", first, *first ? "\n" : "");
+	snprintf(ov->text, sizeof(ov->text), "%s%s%s", first, *first ? "\n" : "", L("Boxart wird geladen\xE2\x80\xA6", "Loading box art\xE2\x80\xA6"));
 	frame(idx, ov);
 	frame(idx, ov);
 	int w = 0, h = 0;
@@ -736,9 +739,9 @@ static bool makeIcon(int idx, Overlay *ov, char *status, size_t statusSize, char
 	u8 *banner = art ? malloc(256 * 128 * 4) : NULL;
 	if(banner) boxartMakeBanner(banner, art, w, h);
 	if(art) boxartFree(art);
-	snprintf(status, statusSize, "%s", art ? "" : "Keine Boxart gefunden - Symbol ohne Bild.");
+	snprintf(status, statusSize, "%s", art ? "" : L("Keine Boxart gefunden - Symbol ohne Bild.", "No box art found - icon without picture."));
 
-	snprintf(ov->text, sizeof(ov->text), "%s%sSymbol wird installiert\xE2\x80\xA6", first, *first ? "\n" : "");
+	snprintf(ov->text, sizeof(ov->text), "%s%s%s", first, *first ? "\n" : "", L("Symbol wird installiert\xE2\x80\xA6", "Installing the icon\xE2\x80\xA6"));
 	frame(idx, ov);
 	frame(idx, ov);
 	char path[300];
@@ -761,16 +764,16 @@ static void homeIcon(int sel)
 	ov.text[0] = 0;
 	if(g->fwd)
 	{
-		snprintf(ov.text, sizeof(ov.text), "Symbol vom HOME-Bildschirm entfernen?\n\nROM und Spielstand bleiben.");
-		ov.hint = "\xEE\x80\x80 Entfernen    \xEE\x80\x81 Abbrechen";
+		snprintf(ov.text, sizeof(ov.text), "%s", L("Symbol vom HOME-Bildschirm entfernen?\n\nROM und Spielstand bleiben.", "Remove the icon from the HOME Menu?\n\nROM and save stay."));
+		ov.hint = L("\xEE\x80\x80 Entfernen    \xEE\x80\x81 Abbrechen", "\xEE\x80\x80 Remove    \xEE\x80\x81 Cancel");
 		if(!(dialog(sel, &ov) & KEY_A)) return;
 		if(fwdRemove(g->fwd, err, sizeof(err)))
 		{
 			g->fwd = 0;
-			snprintf(ov.text, sizeof(ov.text), "Entfernt.");
+			snprintf(ov.text, sizeof(ov.text), "%s", L("Entfernt.", "Removed."));
 		}
 		else snprintf(ov.text, sizeof(ov.text), "%s", err);
-		ov.hint = "\xEE\x80\x80 Weiter";
+		ov.hint = L("\xEE\x80\x80 Weiter", "\xEE\x80\x80 OK");
 		dialog(sel, &ov);
 		return;
 	}
@@ -779,17 +782,18 @@ static void homeIcon(int sel)
 	const bool installed = makeIcon(sel, &ov, status, sizeof(status), err, sizeof(err));
 	if(installed)
 	{
-		ov.title = "Fertig";
+		ov.title = L("Fertig", "Done");
 		ov.colour = C_GREEN;
-		snprintf(ov.text, sizeof(ov.text), "%s\nDas Symbol liegt auf dem HOME-Bildschirm\n(als Geschenk, bis zum ersten Start).\n\nStarten: Symbol antippen, \xEE\x80\x82 halten.", status);
+		snprintf(ov.text, sizeof(ov.text), "%s\n%s", status, L("Das Symbol liegt auf dem HOME-Bildschirm\n(als Geschenk, bis zum ersten Start).\n\nStarten: Symbol antippen, \xEE\x80\x82 halten.",
+		                                                        "The icon is on the HOME Menu\n(as a gift until its first start).\n\nStart: tap the icon, hold \xEE\x80\x82."));
 	}
 	else
 	{
-		ov.title = "Fehler";
+		ov.title = L("Fehler", "Error");
 		ov.colour = C_RED;
 		snprintf(ov.text, sizeof(ov.text), "%s", err);
 	}
-	ov.hint = "\xEE\x80\x80 Weiter";
+	ov.hint = L("\xEE\x80\x80 Weiter", "\xEE\x80\x80 OK");
 	dialog(sel, &ov);
 }
 
@@ -800,17 +804,18 @@ static void updateAllIcons(int sel)
 	Overlay ov = { 0 };
 	int n = 0;
 	for(int i = 0; i < g_count; i++) n += g_games[i].fwd != 0;
-	ov.title = "HOME-Symbole aktualisieren";
+	ov.title = L("HOME-Symbole aktualisieren", "Update HOME Menu icons");
 	ov.colour = C_YELLOW;
 	if(!n)
 	{
-		snprintf(ov.text, sizeof(ov.text), "Noch keine Spiele auf dem HOME-Bildschirm.\n\n\xEE\x80\x83 legt eins dorthin.");
-		ov.hint = "\xEE\x80\x80 Weiter";
+		snprintf(ov.text, sizeof(ov.text), "%s", L("Noch keine Spiele auf dem HOME-Bildschirm.\n\n\xEE\x80\x83 legt eins dorthin.", "No games on the HOME Menu yet.\n\n\xEE\x80\x83 puts one there."));
+		ov.hint = L("\xEE\x80\x80 Weiter", "\xEE\x80\x80 OK");
 		dialog(sel, &ov);
 		return;
 	}
-	snprintf(ov.text, sizeof(ov.text), "%d %s mit aktuellem Bild und Ton\nneu erstellen?\n\nSie bleiben an ihrem Platz.", n, n == 1 ? "Symbol" : "Symbole");
-	ov.hint = "\xEE\x80\x80 Aktualisieren    \xEE\x80\x81 Abbrechen";
+	if(g_en) snprintf(ov.text, sizeof(ov.text), "Make %d %s again with the\ncurrent picture and sound?\n\nThey keep their places.", n, n == 1 ? "icon" : "icons");
+	else snprintf(ov.text, sizeof(ov.text), "%d %s mit aktuellem Bild und Ton\nneu erstellen?\n\nSie bleiben an ihrem Platz.", n, n == 1 ? "Symbol" : "Symbole");
+	ov.hint = L("\xEE\x80\x80 Aktualisieren    \xEE\x80\x81 Abbrechen", "\xEE\x80\x80 Update    \xEE\x80\x81 Cancel");
 	if(!(dialog(sel, &ov) & KEY_A)) return;
 	int done = 0, failed = 0;
 	char err[128] = "", status[96];
@@ -820,16 +825,124 @@ static void updateAllIcons(int sel)
 		ov.title = g_games[i].name;
 		ov.colour = C_YELLOW;
 		ov.hint = NULL;
-		snprintf(ov.text, sizeof(ov.text), "%d von %d", done + failed + 1, n);
+		snprintf(ov.text, sizeof(ov.text), L("%d von %d", "%d of %d"), done + failed + 1, n);
 		if(makeIcon(i, &ov, status, sizeof(status), err, sizeof(err))) done++;
 		else failed++;
 	}
-	ov.title = failed ? "Nicht alle aktualisiert" : "Fertig";
+	ov.title = failed ? L("Nicht alle aktualisiert", "Not all updated") : L("Fertig", "Done");
 	ov.colour = failed ? C_RED : C_GREEN;
-	if(failed) snprintf(ov.text, sizeof(ov.text), "%d aktualisiert, %d fehlgeschlagen.\n\n%s", done, failed, err);
+	if(failed) snprintf(ov.text, sizeof(ov.text), L("%d aktualisiert, %d fehlgeschlagen.\n\n%s", "%d updated, %d failed.\n\n%s"), done, failed, err);
+	else if(g_en) snprintf(ov.text, sizeof(ov.text), "%d %s updated.", done, done == 1 ? "icon" : "icons");
 	else snprintf(ov.text, sizeof(ov.text), "%d %s aktualisiert.", done, done == 1 ? "Symbol" : "Symbole");
-	ov.hint = "\xEE\x80\x80 Weiter";
+	ov.hint = L("\xEE\x80\x80 Weiter", "\xEE\x80\x80 OK");
 	dialog(sel, &ov);
+}
+
+// ---------------------------------------------------------------------------------------------
+// settings: sdmc:/3ds/advance_menu/settings.ini - also read by the FIRM (language, Circle Pad)
+// and the forwarders (language)
+
+#define SETTINGS_PATH "sdmc:/3ds/advance_menu/settings.ini"
+
+static bool g_circlePad = false;
+
+static bool loadSettings(void)
+{
+	FILE *f = fopen(SETTINGS_PATH, "rb");
+	if(!f) return false;
+	char line[64];
+	while(fgets(line, sizeof(line), f))
+	{
+		if(strncmp(line, "language=", 9) == 0) g_en = strncmp(line + 9, "en", 2) == 0;
+		if(strncmp(line, "circlePad=", 10) == 0) g_circlePad = line[10] == '1';
+	}
+	fclose(f);
+	return true;
+}
+
+static void saveSettings(void)
+{
+	mkdir("sdmc:/3ds", 0777);
+	mkdir("sdmc:/3ds/advance_menu", 0777);
+	FILE *f = fopen(SETTINGS_PATH ".part", "wb");
+	if(!f) return;
+	const int n = fprintf(f, "language=%s\ncirclePad=%d\n", g_en ? "en" : "de", g_circlePad ? 1 : 0);
+	const bool ok = fclose(f) == 0 && n > 0;
+	if(ok)
+	{
+		remove(SETTINGS_PATH);
+		rename(SETTINGS_PATH ".part", SETTINGS_PATH);
+	}
+	else remove(SETTINGS_PATH ".part");
+}
+
+static void settingsMenu(int sel)
+{
+	int item = 0;
+	bool changed = false;
+	enum { S_LANGUAGE, S_CIRCLEPAD, S_ICONS, S_COUNT };
+	while(aptMainLoop())
+	{
+		hidScanInput();
+		u32 down = hidKeysDown();
+		const u32 rep = hidKeysDownRepeat();
+		if(down & (KEY_B | KEY_SELECT)) break;
+		if(rep & KEY_DOWN) item = (item + 1) % S_COUNT;
+		if(rep & KEY_UP) item = (item + S_COUNT - 1) % S_COUNT;
+		if(down & KEY_TOUCH)
+		{
+			touchPosition tp;
+			hidTouchRead(&tp);
+			for(int i = 0; i < S_COUNT; i++)
+				if(tp.py >= 72 + i * 30 && tp.py < 100 + i * 30 && tp.px >= 22 && tp.px < SCREEN_BOT_W - 22)
+				{
+					if(item == i) down |= KEY_A; // a second tap changes it
+					item = i;
+				}
+		}
+		if(down & (KEY_A | KEY_LEFT | KEY_RIGHT))
+		{
+			if(item == S_LANGUAGE) { g_en = !g_en; changed = true; }
+			else if(item == S_CIRCLEPAD) { g_circlePad = !g_circlePad; changed = true; }
+			else if(item == S_ICONS && (down & KEY_A))
+			{
+				if(changed) { saveSettings(); changed = false; }
+				updateAllIcons(sel);
+			}
+		}
+
+		uiFrameBegin();
+		drawTop(sel);
+		uiBeginBottom(C_BG_BOT);
+		uiGradient(0, 0, SCREEN_BOT_W, SCREEN_H, C_BG_TOP, C_BG_BOT);
+		uiRound(14, 14, SCREEN_BOT_W - 28, 190, 10, C_PANEL);
+		uiText(L("Einstellungen", "Settings"), SCREEN_BOT_W / 2, 24, 0.6f, C_YELLOW, UI_CENTRE, 0);
+		const char *names[S_COUNT] = { L("Sprache", "Language"), L("Schiebepad im Spiel", "Circle Pad in games"),
+		                               L("Alle HOME-Symbole aktualisieren", "Update all HOME Menu icons") };
+		const char *values[S_COUNT] = { g_en ? "English" : "Deutsch", g_circlePad ? L("An", "On") : L("Aus", "Off"), "" };
+		for(int i = 0; i < S_COUNT; i++)
+		{
+			const float y = 72 + i * 30;
+			if(i == item) uiRound(22, y - 2, SCREEN_BOT_W - 44, 28, 6, C2D_Color32(0x45, 0x48, 0x72, 0xFF));
+			uiText(names[i], 32, y + 3, 0.5f, C_TEXT, UI_LEFT, *values[i] ? 170 : SCREEN_BOT_W - 64);
+			if(*values[i]) uiText(values[i], SCREEN_BOT_W - 32, y + 3, 0.5f, i == item ? C_YELLOW : C_DIM, UI_RIGHT, 0);
+		}
+		const char *info = item == S_LANGUAGE ? L("Gilt auch f\xC3\xBCr die Liste im Spiel und die Symbole.", "Also for the list in the FIRM and the icons.")
+		                 : item == S_CIRCLEPAD ? (g_circlePad ? L("Bewegt wie das Steuerkreuz. Das Steuerkreuz\nkann dann bis zu 1 Bild sp\xC3\xA4ter reagieren.",
+		                                                          "Moves like the D-pad. The D-pad may then\nreact up to 1 frame later.")
+		                                                      : L("Nur das Steuerkreuz - ohne Verz\xC3\xB6gerung.", "Only the D-pad - no delay."))
+		                 : L("Mit aktuellem Bild und Ton neu erstellen.", "Made again with the current picture and sound.");
+		char buf[160];
+		snprintf(buf, sizeof(buf), "%s", info);
+		char *nl = strchr(buf, '\n');
+		if(nl) *nl = 0;
+		uiText(buf, SCREEN_BOT_W / 2, 166, 0.4f, C_DIM, UI_CENTRE, SCREEN_BOT_W - 40);
+		if(nl) uiText(nl + 1, SCREEN_BOT_W / 2, 182, 0.4f, C_DIM, UI_CENTRE, SCREEN_BOT_W - 40);
+		uiRect(0, 212, SCREEN_BOT_W, 28, C_BAR);
+		uiText(L("\xEE\x80\x80 \xC3\x84ndern    \xEE\x80\x81 Zur\xC3\xBC" "ck", "\xEE\x80\x80 Change    \xEE\x80\x81 Back"), SCREEN_BOT_W / 2, 218, 0.45f, C_DIM, UI_CENTRE, 0);
+		uiFrameEnd();
+	}
+	if(changed) saveSettings();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -844,6 +957,18 @@ int main(void)
 	}
 	amInit();
 	acInit();
+	if(!loadSettings())
+	{
+		// first start: the system's language
+		u8 lang = CFG_LANGUAGE_DE;
+		if(R_SUCCEEDED(cfguInit()))
+		{
+			CFGU_GetSystemLanguage(&lang);
+			cfguExit();
+		}
+		g_en = lang != CFG_LANGUAGE_DE;
+		saveSettings();
+	}
 	boxartInit();
 
 	// the default pictures (no box art yet)
@@ -873,6 +998,7 @@ int main(void)
 		const u32 down = hidKeysDown();
 		const u32 rep = hidKeysDownRepeat();
 		if(down & KEY_START) break;
+		if(!g_count && (down & KEY_SELECT)) settingsMenu(0);
 
 		if(g_count > 0)
 		{
@@ -895,7 +1021,7 @@ int main(void)
 			if(sel != old) stable = 0;
 			if(down & KEY_A) startGame(sel);
 			if(down & KEY_Y) homeIcon(sel);
-			if(down & KEY_SELECT) updateAllIcons(sel);
+			if(down & KEY_SELECT) settingsMenu(sel);
 		}
 		stable++;
 		g_scroll += (sel - g_scroll) * 0.35f;

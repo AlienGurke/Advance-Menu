@@ -46,6 +46,38 @@ static RtcTimeDate g_playStart;
 static char g_playRom[256];
 static bool g_playing = false;
 
+// Advance Menu settings (sdmc:/3ds/advance_menu/settings.ini, written by the app)
+bool g_amEnglish = false;       // texts in English (else German)
+static bool g_amCirclePad = false; // the Circle Pad moves too (D-pad in software: up to 1 frame later)
+
+static void readAdvanceSettings(void)
+{
+	FHandle f;
+	if(fOpen(&f, "sdmc:/3ds/advance_menu/settings.ini", FA_OPEN_EXISTING | FA_READ) != RES_OK) return;
+	char buf[512];
+	u32 read = 0;
+	fRead(f, buf, sizeof(buf) - 1, &read);
+	fClose(f);
+	buf[read] = '\0';
+	for(char *line = buf; line && *line; )
+	{
+		char *next = strchr(line, '\n');
+		if(next) *next++ = '\0';
+		if(strncmp(line, "language=", 9) == 0) g_amEnglish = strncmp(line + 9, "en", 2) == 0;
+		if(strncmp(line, "circlePad=", 10) == 0) g_amCirclePad = line[10] == '1';
+		line = next;
+	}
+}
+
+// the Circle Pad on the D-pad - only where the D-pad is not mapped already (config.ini)
+static void applyCirclePad(void)
+{
+	if(!g_amCirclePad) return;
+	u32 *const maps = g_oafConfig.buttonMaps;
+	for(unsigned i = 0; i < 4; i++) // RIGHT, LEFT, UP, DOWN: bits 4-7, the Circle Pad 28-31
+		if(maps[4 + i] == 0) maps[4 + i] = (1u << (4 + i)) | (1u << (28 + i));
+}
+
 
 
 static u32 fixRomPadding(const u32 romFileSize)
@@ -288,6 +320,7 @@ Result oafInitAndRun(void)
 		{
 			// Try to load the ROM path from autoboot.txt.
 			// If this file doesn't exist show the file browser.
+			readAdvanceSettings();
 			res = fsLoadPathFromFile("autoboot.txt", filePath);
 			// Advance Menu: used once (a forwarder writes it before each start; left behind it
 			// would skip the list every time)
@@ -315,6 +348,7 @@ Result oafInitAndRun(void)
 			rom2GameCfgPath(filePath);
 			res = parseOafConfig(filePath, &g_oafConfig, false);
 			if(res != RES_OK && res != RES_FR_NO_FILE) break;
+			applyCirclePad();
 
 			// Adjust the path for the save file and get save type.
 			gameCfg2SavePath(filePath, g_oafConfig.saveSlot);

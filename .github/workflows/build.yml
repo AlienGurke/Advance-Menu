@@ -74,16 +74,16 @@ jobs:
           sed 's#"sdmc:/3ds/advance_menu/forwarders"#"map"#; s#mkdir("sdmc:/3ds[^)]*);##g' ../../app/source/forwarder.c > forwarder.c
           sed 's#<3ds.h>#"3ds.h"#' ../../app/source/forwarder.h > forwarder.h
           mkdir -p map
-          gcc -O1 -I. -I../../app/source -o harness harness.c forwarder.c ../../app/source/sha256.c ../../app/source/banner.c
+          gcc -O1 -I. -I../../app/source -I../../common -o harness harness.c forwarder.c ../../app/source/sha256.c ../../app/source/banner.c
           ./harness
           python3 check.py forwarder_template.cia | grep -a "banner:\|sound:"
           python3 check.py out.cia
           # with an own sound (44.1 kHz stereo, 5 s: becomes 32 kHz stereo, 3 s; then 8-bit mono 11 kHz)
           python3 -c "import wave,struct,math;w=wave.open('test.wav','wb');w.setnchannels(2);w.setsampwidth(2);w.setframerate(44100);w.writeframes(b''.join(struct.pack('<hh',int(9000*math.sin(i/20)),0) for i in range(44100*5)));w.close();w=wave.open('test8.wav','wb');w.setnchannels(1);w.setsampwidth(1);w.setframerate(11025);w.writeframes(bytes(128+int(60*math.sin(i/9)) for i in range(11025)));w.close()"
-          gcc -O1 -I. -I../../app/source -DBANNER_WAV_PATH='"test.wav"' -o harness2 harness.c forwarder.c ../../app/source/sha256.c ../../app/source/banner.c
+          gcc -O1 -I. -I../../app/source -I../../common -DBANNER_WAV_PATH='"test.wav"' -o harness2 harness.c forwarder.c ../../app/source/sha256.c ../../app/source/banner.c
           ./harness2
           python3 check.py out.cia
-          gcc -O1 -I. -I../../app/source -DBANNER_WAV_PATH='"test8.wav"' -o harness3 harness.c forwarder.c ../../app/source/sha256.c ../../app/source/banner.c
+          gcc -O1 -I. -I../../app/source -I../../common -DBANNER_WAV_PATH='"test8.wav"' -o harness3 harness.c forwarder.c ../../app/source/sha256.c ../../app/source/banner.c
           ./harness3
           python3 check.py out.cia
       - uses: actions/upload-artifact@v4

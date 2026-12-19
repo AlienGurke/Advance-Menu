@@ -335,12 +335,14 @@ void boxartMakeBanner(u8 *banner, const u8 *art, int w, int h)
 	cr = (cr * 3 + grey) / 4 * 85 / 100; cg = (cg * 3 + grey) / 4 * 85 / 100; cb = (cb * 3 + grey) / 4 * 85 / 100;
 
 	const int x0 = 76, x1 = 179, y0 = 4, y1 = 119, rad = 6;
-	// shadow
-	for(int y = y1 - 2; y < 128; y++)
-		for(int x = x0 + 4; x <= x1 + 4 && x < 256; x++)
+	// shadow: straight below, fading downwards and at both ends (no corner sticking out)
+	for(int y = y1 + 1; y <= y1 + 6 && y < 128; y++)
+		for(int x = x0 + 3; x <= x1 - 3; x++)
 		{
-			const int d = y - (y1 - 2);
-			blend(banner, 256, x, y, 0, 0, 0, (u8)(d < 6 ? 70 - d * 10 : 0));
+			const int d = y - y1, end = x - (x0 + 3) < x1 - 3 - x ? x - (x0 + 3) : x1 - 3 - x;
+			int a = (7 - d) * 9;
+			if(end < 8) a = a * (end + 1) / 9;
+			blend(banner, 256, x, y, 0, 0, 0, (u8)a);
 		}
 	// body
 	for(int y = y0; y <= y1; y++)
@@ -375,4 +377,12 @@ void boxartMakeBanner(u8 *banner, const u8 *art, int w, int h)
 	rect(banner, 256, lx0 - 1, ly0 - 1, lx0 - 1, ly1, clamp8(cr - 60), clamp8(cg - 60), clamp8(cb - 60));
 	rect(banner, 256, lx0, ly0, lx1, ly1, 245, 245, 245);
 	if(art) cover(banner, 256, lx0 + 2, ly0 + 2, lx1 - lx0 - 3, ly1 - ly0 - 3, art, w, h);
+	// a soft gloss over the upper left of the label
+	for(int y = ly0; y <= ly1; y++)
+		for(int x = lx0; x <= lx1; x++)
+		{
+			const int k = (x - lx0) + (y - ly0);
+			const int span = (lx1 - lx0) * 2 / 3;
+			if(k < span) blend(banner, 256, x, y, 255, 255, 255, (u8)(26 * (span - k) / span));
+		}
 }
