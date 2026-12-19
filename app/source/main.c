@@ -18,6 +18,7 @@
 #include "forwarder.h"
 #include "ui.h"
 #include "lang.h"
+#include "debuglog.h"
 
 #define ROM_DIR       "sdmc:/roms/gba"
 #define OAF_DIR       "sdmc:/3ds/open_agb_firm"
@@ -449,6 +450,7 @@ static void artThread(void *arg)
 		}
 		if(pick < 0) break;
 		Game *g = &g_games[pick];
+		dlog("box art: download game %d (%.30s)", pick, g->name);
 		const int r = boxartFetch(g->base);
 		if(r == 1)
 		{
@@ -483,7 +485,8 @@ static void startArtThread(void)
 		if(g_games[i].art == ART_UNKNOWN) todo++;
 	if(!todo) return;
 	u32 wifi = 0;
-	if(R_FAILED(ACU_GetWifiStatus(&wifi)) || !wifi) { g_artOffline = true; return; }
+	if(R_FAILED(ACU_GetWifiStatus(&wifi)) || !wifi) { g_artOffline = true; dlog("box art: %d to load, no WiFi", todo); return; }
+	dlog("box art: %d to load", todo);
 	g_artTodo = todo;
 	g_artRunning = true;
 	s32 prio = 0x30;
@@ -563,6 +566,9 @@ static bool picWork(void)
 	if(pick < 0) return false;
 
 	Game *g = &g_games[pick];
+	const double tJob = dlogMs();
+	dlog("job: game %d (%.30s) icon %d banner %d%s, sel %d, art %d", pick, g->name, wantIcon, slot >= 0,
+	     !wantIcon && slot < 0 ? " (ready on SD)" : "", sel, g->art);
 	u8 *icon = wantIcon ? malloc(48 * 48 * 4) : NULL;
 	u8 *banner = slot >= 0 ? malloc(256 * 128 * 4) : NULL;
 	bool art = false;
@@ -593,6 +599,7 @@ static bool picWork(void)
 	if(art && !g->prepared) { g->prepared = true; g_prepDone++; }
 	g->busy = false;
 	LightLock_Unlock(&g_picLock);
+	dlog("job done: game %d, box art %d, %.0f ms", pick, art, dlogMs() - tJob);
 	return true;
 }
 
@@ -603,7 +610,12 @@ static void picThread(void *arg)
 		if(!picWork())
 		{
 			LightEvent_Clear(&g_picEvent);
-			if(!picWork() && !g_picQuit) LightEvent_Wait(&g_picEvent); // (a wish between the two)
+			if(!picWork() && !g_picQuit)
+			{
+				dlog("picture thread waits");
+				LightEvent_Wait(&g_picEvent); // (a wish between the two)
+				dlog("picture thread wakes");
+			}
 		}
 }
 
@@ -622,10 +634,14 @@ static void startPicThread(void)
 	// while the menu waits for the screen (lower priority: the menu always comes first)
 	bool n3ds = false;
 	APT_CheckNew3DS(&n3ds);
-	if(R_SUCCEEDED(APT_SetAppCpuTimeLimit(80))) g_picThreads[0] = threadCreate(picThread, NULL, 64 * 1024, prio + 1, 1, false);
+	const Result limit = APT_SetAppCpuTimeLimit(80);
+	if(R_SUCCEEDED(limit)) g_picThreads[0] = threadCreate(picThread, NULL, 64 * 1024, prio + 1, 1, false);
 	if(n3ds) g_picThreads[1] = threadCreate(picThread, NULL, 64 * 1024, prio + 1, 2, false);
+	const bool core2 = g_picThreads[1] != NULL;
 	if(!g_picThreads[1]) g_picThreads[1] = threadCreate(picThread, NULL, 64 * 1024, prio + 1, -2, false);
 	if(!g_picThreads[0] && !g_picThreads[1]) g_picThreads[0] = threadCreate(picThread, NULL, 64 * 1024, prio + 1, -2, false);
+	dlog("picture threads: main prio 0x%lX, New 3DS %d, core-1 limit %08lX, core 1 %d, core 2 %d, other %d, to prepare %d",
+	     (unsigned long)prio, n3ds, (unsigned long)limit, g_picThreads[0] != NULL, core2, !core2 && g_picThreads[1] != NULL, g_prepTodo);
 }
 
 static void stopPicThread(void)
@@ -669,6 +685,7 @@ static void updatePictures(int sel)
 		}
 		if(g->iconState == ICON_TILED && dist <= ICON_KEEP + 2)
 		{
+			dlog("icon shown: game %d", i);
 			uiPicLoadTiled(&g->icon, g->iconTiled, 48, 48);
 			free(g->iconTiled);
 			g->iconTiled = NULL;
@@ -687,6 +704,7 @@ static void updatePictures(int sel)
 		const int k = slotFor(sel);
 		if(k >= 0 && g_slots[k].ready)
 		{
+			dlog("banner shown: game %d%s", sel, g_slots[k].tiled ? "" : " (plain)");
 			if(g_slots[k].tiled) uiPicLoadTiled(&g_banner, g_slots[k].tiled, 256, 128);
 			else uiPicFree(&g_banner);
 			g_bannerFor = sel;
@@ -896,6 +914,8 @@ static void startGame(int sel)
 			frame(sel, &ov);
 			stopArtThread();
 			svcSleepThread(200000000LL); // the text is seen
+			dlog("--- restart into the game");
+			dlogFlush();
 			APT_HardwareResetAsync();
 			for(;;) svcSleepThread(1000000000LL);
 		}
@@ -1044,6 +1064,7 @@ static bool loadSettings(void)
 	{
 		if(strncmp(line, "language=", 9) == 0) g_en = strncmp(line + 9, "en", 2) == 0;
 		if(strncmp(line, "circlePad=", 10) == 0) g_circlePad = line[10] == '1';
+		if(strncmp(line, "debugLog=", 9) == 0) g_debugLog = line[9] == '1';
 	}
 	fclose(f);
 	return true;
@@ -1055,7 +1076,7 @@ static void saveSettings(void)
 	mkdir("sdmc:/3ds/advance_menu", 0777);
 	FILE *f = fopen(SETTINGS_PATH ".part", "wb");
 	if(!f) return;
-	const int n = fprintf(f, "language=%s\ncirclePad=%d\n", g_en ? "en" : "de", g_circlePad ? 1 : 0);
+	const int n = fprintf(f, "language=%s\ncirclePad=%d\ndebugLog=%d\n", g_en ? "en" : "de", g_circlePad ? 1 : 0, g_debugLog ? 1 : 0);
 	const bool ok = fclose(f) == 0 && n > 0;
 	if(ok)
 	{
@@ -1130,7 +1151,7 @@ static void settingsMenu(int sel)
 {
 	int item = 0;
 	bool changed = false;
-	enum { S_LANGUAGE, S_CIRCLEPAD, S_ICONS, S_TEST, S_COUNT };
+	enum { S_LANGUAGE, S_CIRCLEPAD, S_ICONS, S_TEST, S_DEBUG, S_COUNT };
 	while(aptMainLoop())
 	{
 		hidScanInput();
@@ -1144,7 +1165,7 @@ static void settingsMenu(int sel)
 			touchPosition tp;
 			hidTouchRead(&tp);
 			for(int i = 0; i < S_COUNT; i++)
-				if(tp.py >= 56 + i * 26 && tp.py < 80 + i * 26 && tp.px >= 22 && tp.px < SCREEN_BOT_W - 22)
+				if(tp.py >= 50 + i * 24 && tp.py < 74 + i * 24 && tp.px >= 22 && tp.px < SCREEN_BOT_W - 22)
 				{
 					if(item == i) down |= KEY_A; // a second tap changes it
 					item = i;
@@ -1155,6 +1176,7 @@ static void settingsMenu(int sel)
 			if(item == S_LANGUAGE) { g_en = !g_en; changed = true; }
 			else if(item == S_CIRCLEPAD) { g_circlePad = !g_circlePad; changed = true; }
 			else if(item == S_TEST && (down & KEY_A)) speedTest(sel);
+			else if(item == S_DEBUG) { g_debugLog = !g_debugLog; changed = true; }
 			else if(item == S_ICONS && (down & KEY_A))
 			{
 				if(changed) { saveSettings(); changed = false; }
@@ -1170,27 +1192,28 @@ static void settingsMenu(int sel)
 		uiText(L("Einstellungen", "Settings"), SCREEN_BOT_W / 2, 24, 0.6f, C_YELLOW, UI_CENTRE, 0);
 		const char *names[S_COUNT] = { L("Sprache", "Language"), L("Schiebepad im Spiel", "Circle Pad in games"),
 		                               L("Alle HOME-Symbole aktualisieren", "Update all HOME Menu icons"),
-		                               L("Test: Bilder-Geschwindigkeit", "Test: picture speed") };
-		const char *values[S_COUNT] = { g_en ? "English" : "Deutsch", g_circlePad ? L("An", "On") : L("Aus", "Off"), "", "" };
+		                               L("Test: Bilder-Geschwindigkeit", "Test: picture speed"), L("Debug-Log", "Debug log") };
+		const char *values[S_COUNT] = { g_en ? "English" : "Deutsch", g_circlePad ? L("An", "On") : L("Aus", "Off"), "", "", g_debugLog ? L("An", "On") : L("Aus", "Off") };
 		for(int i = 0; i < S_COUNT; i++)
 		{
-			const float y = 58 + i * 26;
-			if(i == item) uiRound(22, y - 2, SCREEN_BOT_W - 44, 24, 6, C2D_Color32(0x45, 0x48, 0x72, 0xFF));
-			uiText(names[i], 32, y + 3, 0.5f, C_TEXT, UI_LEFT, *values[i] ? 170 : SCREEN_BOT_W - 64);
-			if(*values[i]) uiText(values[i], SCREEN_BOT_W - 32, y + 3, 0.5f, i == item ? C_YELLOW : C_DIM, UI_RIGHT, 0);
+			const float y = 52 + i * 24;
+			if(i == item) uiRound(22, y - 2, SCREEN_BOT_W - 44, 22, 6, C2D_Color32(0x45, 0x48, 0x72, 0xFF));
+			uiText(names[i], 32, y + 2, 0.48f, C_TEXT, UI_LEFT, *values[i] ? 170 : SCREEN_BOT_W - 64);
+			if(*values[i]) uiText(values[i], SCREEN_BOT_W - 32, y + 2, 0.48f, i == item ? C_YELLOW : C_DIM, UI_RIGHT, 0);
 		}
 		const char *info = item == S_LANGUAGE ? L("Gilt auch f\xC3\xBCr die Liste im Spiel und die Symbole.", "Also for the list in the FIRM and the icons.")
 		                 : item == S_CIRCLEPAD ? (g_circlePad ? L("Bewegt wie das Steuerkreuz. Das Steuerkreuz\nkann dann bis zu 1 Bild sp\xC3\xA4ter reagieren.",
 		                                                          "Moves like the D-pad. The D-pad may then\nreact up to 1 frame later.")
 		                                                      : L("Nur das Steuerkreuz - ohne Verz\xC3\xB6gerung.", "Only the D-pad - no delay."))
+		                 : item == S_DEBUG ? L("Schreibt /3ds/advance_menu/debug.log - zum Fehlersuchen.", "Writes /3ds/advance_menu/debug.log - to find problems.")
 		                 : item == S_ICONS ? L("Mit aktuellem Bild und Ton neu erstellen.", "Made again with the current picture and sound.")
 		                 : L("Misst, wie lange ein Bild auf jedem Kern dauert\n(auch in /3ds/advance_menu/speedtest.txt).", "Measures how long a picture takes on each core\n(also in /3ds/advance_menu/speedtest.txt).");
 		char buf[160];
 		snprintf(buf, sizeof(buf), "%s", info);
 		char *nl = strchr(buf, '\n');
 		if(nl) *nl = 0;
-		uiText(buf, SCREEN_BOT_W / 2, 168, 0.4f, C_DIM, UI_CENTRE, SCREEN_BOT_W - 40);
-		if(nl) uiText(nl + 1, SCREEN_BOT_W / 2, 184, 0.4f, C_DIM, UI_CENTRE, SCREEN_BOT_W - 40);
+		uiText(buf, SCREEN_BOT_W / 2, 176, 0.4f, C_DIM, UI_CENTRE, SCREEN_BOT_W - 40);
+		if(nl) uiText(nl + 1, SCREEN_BOT_W / 2, 191, 0.4f, C_DIM, UI_CENTRE, SCREEN_BOT_W - 40);
 		uiRect(0, 212, SCREEN_BOT_W, 28, C_BAR);
 		uiText(L("\xEE\x80\x80 \xC3\x84ndern    \xEE\x80\x81 Zur\xC3\xBC" "ck", "\xEE\x80\x80 Change    \xEE\x80\x81 Back"), SCREEN_BOT_W / 2, 218, 0.45f, C_DIM, UI_CENTRE, 0);
 		uiFrameEnd();
@@ -1203,6 +1226,8 @@ static void settingsMenu(int sel)
 int main(void)
 {
 	osSetSpeedupEnable(true); // New 3DS: 804 MHz
+	dlogInit();
+	g_debugLog = true; // for now on unless the settings say otherwise
 	gfxInitDefault();
 	if(!uiInit())
 	{
@@ -1242,6 +1267,7 @@ int main(void)
 	scanGames();
 	readPlayLog();
 	syncPlayTime();
+	dlog("--- start: %d games", g_count);
 	readArtStates();
 	startPicThread();
 	startArtThread();
@@ -1279,6 +1305,12 @@ int main(void)
 		}
 		g_scroll += (sel - g_scroll) * 0.35f;
 		if(fabsf(sel - g_scroll) < 0.01f) g_scroll = sel;
+		static int frames = 0;
+		if(++frames % 60 == 0) dlogFlush();
+		static double lastFrame = 0;
+		const double now = dlogMs();
+		if(lastFrame && now - lastFrame > 50) dlog("slow frame: %.0f ms", now - lastFrame);
+		lastFrame = now;
 		// pictures are changed only here: the previous frame is finished (no texture in use)
 		uiFrameBegin();
 		updatePictures(sel);
@@ -1287,8 +1319,10 @@ int main(void)
 		uiFrameEnd();
 	}
 
+	dlog("--- exit");
 	stopArtThread();
 	stopPicThread();
+	dlogFlush();
 	if(!g_artThread) boxartShutdown(); // (a download still running keeps it)
 	for(int i = 0; i < g_count; i++) uiPicFree(&g_games[i].icon);
 	uiPicFree(&g_banner);

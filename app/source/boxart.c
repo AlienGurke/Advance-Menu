@@ -4,6 +4,7 @@
 // Copyright (C) 2026 AlienGurke. GPL-3.0-or-later.
 
 #include "boxart.h"
+#include "debuglog.h"
 
 #include <3ds.h>
 #include <curl/curl.h>
@@ -131,10 +132,12 @@ static int downloadLocked(const char *url, Buf *b)
 	struct stat st;
 	if(stat("sdmc:/config/ssl/cacert.pem", &st) == 0) curl_easy_setopt(c, CURLOPT_CAINFO, "sdmc:/config/ssl/cacert.pem");
 	else curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L); // only a picture; no certificates on the SD
+	const double t0 = dlogMs();
 	const CURLcode res = curl_easy_perform(c);
 	long code = 0;
 	curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
 	curl_easy_cleanup(c);
+	dlog("download: curl %d, HTTP %ld, %u bytes, %.0f ms", (int)res, code, (unsigned)b->len, dlogMs() - t0);
 	if(res == CURLE_OK && code == 200 && b->len > 8) return 1;
 	return res == CURLE_OK && code == 404 ? 0 : -1;
 }
@@ -296,18 +299,22 @@ static bool picturesLocked(const char *romName, u8 *icon, u8 *banner)
 	if(iconOk && bannerOk) return true;
 
 	// made once from the box art (decoding it takes long), then kept small on the SD
+	const double t0 = dlogMs();
 	int w, h;
 	u8 *art = boxartLoadCached(romName, &w, &h);
-	if(!art) return false;
+	const double t1 = dlogMs();
+	if(!art) { dlog("pictures %.40s: no box art (%.0f ms)", romName, t1 - t0); return false; }
 	u8 *ic = malloc(48 * 48 * 4), *bn = malloc(256 * 128 * 4);
 	if(ic && bn)
 	{
 		boxartMakeIcon(ic, art, w, h);
 		boxartMakeBanner(bn, art, w, h);
+		const double t2 = dlogMs();
 		mkdir(ICON_DIR, 0777);
 		mkdir(BANNER_DIR, 0777);
 		writeExact(iconFile, ic, 48 * 48 * 4, NULL);
 		writeExact(bannerFile, bn, 256 * 128 * 4, BANNER_MAGIC);
+		dlog("pictures %.40s: read+decode %.0f, make %.0f, write %.0f ms (%dx%d)", romName, t1 - t0, t2 - t1, dlogMs() - t2, w, h);
 		if(icon) memcpy(icon, ic, 48 * 48 * 4);
 		if(banner) memcpy(banner, bn, 256 * 128 * 4);
 	}
