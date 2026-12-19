@@ -1,5 +1,5 @@
 // Advance Menu - HOME menu banner (top screen) for a forwarder: the template's banner (CBMD) is
-// rebuilt with a new 256x128 picture; its CGFX header and sound are kept.
+// rebuilt with a new 256x128 picture and optionally an own sound; its CGFX header is kept.
 //
 // Copyright (C) 2026 AlienGurke. GPL-3.0-or-later.
 
@@ -129,6 +129,52 @@ static u8 *lz11Compress(const u8 *in, u32 size, u32 *outSize)
 	return out;
 }
 
+static void wr16(u8 *p, u16 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); }
+
+// a stereo PCM16 CWAV as bannertool writes it (header 0x40, INFO 0x60, DATA, one block per channel);
+// pcm: interleaved stereo; cut to what fits in room. NULL if nothing fits
+static u8 *cwavBuild(const s16 *pcm, u32 frames, u32 rate, u32 room, u32 *outSize)
+{
+	const u32 head = 0x40, info = 0x60, dataHead = 0x20;
+	if(room < head + info + dataHead + 4 * 64) return NULL;
+	if(head + info + dataHead + frames * 4 > room) frames = (room - head - info - dataHead) / 4;
+	const u32 perChannel = frames * 2, dataSize = dataHead + perChannel * 2, total = head + info + dataSize;
+	u8 *o = calloc(total, 1);
+	if(!o) return NULL;
+	memcpy(o, "CWAV", 4);
+	wr16(o + 0x04, 0xFEFF);
+	wr16(o + 0x06, (u16)head);
+	wr32(o + 0x08, 0x02010000);
+	wr32(o + 0x0C, total);
+	wr16(o + 0x10, 2);
+	wr16(o + 0x14, 0x7000); wr32(o + 0x18, head); wr32(o + 0x1C, info);
+	wr16(o + 0x20, 0x7001); wr32(o + 0x24, head + info); wr32(o + 0x28, dataSize);
+	u8 *in = o + head;
+	memcpy(in, "INFO", 4);
+	wr32(in + 0x04, info);
+	in[0x08] = 1;                    // PCM16, no loop
+	wr32(in + 0x0C, rate);
+	wr32(in + 0x10, 0);
+	wr32(in + 0x14, frames);         // loop end = length
+	wr32(in + 0x1C, 2);              // channel info table
+	for(u32 c = 0; c < 2; c++)
+	{
+		u8 *ref = in + 0x20 + c * 8, *ci = in + 0x30 + c * 0x14;
+		wr16(ref, 0x7100);
+		wr32(ref + 4, 4 + 2 * 8 + c * 0x14);
+		wr16(ci, 0x1F00);
+		wr32(ci + 4, dataHead - 8 + c * perChannel);
+		wr32(ci + 12, 0xFFFFFFFF);
+	}
+	u8 *d = o + head + info;
+	memcpy(d, "DATA", 4);
+	wr32(d + 4, dataSize);
+	for(u32 f = 0; f < frames; f++)
+		for(u32 c = 0; c < 2; c++) wr16(d + dataHead + c * perChannel + f * 2, (u16)pcm[f * 2 + c]);
+	*outSize = total;
+	return o;
+}
+
 bool bannerRebuild(u8 *slot, u32 slotSize, const u8 *rgba, const s16 *pcm, u32 samples, u32 rate)
 {
 	if(slotSize < 0x88 || memcmp(slot, "CBMD", 4) != 0) return false;
@@ -155,37 +201,22 @@ bool bannerRebuild(u8 *slot, u32 slotSize, const u8 *rgba, const s16 *pcm, u32 s
 	free(cgfx);
 	if(!comp) return false;
 
-	// the sound: from the old CWAV offset to its own size field (CWAV header: size at 0x0C)
+	// the sound: the template's CWAV, or an own one built from pcm (the HOME menu plays only
+	// stereo banner sounds of at most 3 s; anything else gives its default beep)
 	const u8 *cwav = slot + cwavOff;
 	const u32 cwavSize = memcmp(cwav, "CWAV", 4) == 0 ? rd32(cwav + 0xC) : 0;
-	const u32 newCwavOff = (0x88 + compSize + 0xF) & ~0xFu;
-	if(!cwavSize || cwavOff + cwavSize > slotSize || newCwavOff + cwavSize > slotSize) { free(comp); return false; }
-
-	// an own sound: the template's CWAV (mono PCM16) keeps its header, gets new samples, as many as
-	// fit in the slot
-	u32 soundSize = cwavSize;
-	const u32 dataOff = rd32(cwav + 0x24), infoOff = rd32(cwav + 0x18);
-	if(pcm && samples && dataOff + 0x20 < cwavSize && cwav[infoOff + 8] == 1)
+	const u32 newCwavOff = (0x88 + compSize + 0x1F) & ~0x1Fu;
+	if(!cwavSize || cwavOff + cwavSize > slotSize || newCwavOff >= slotSize) { free(comp); return false; }
+	u32 soundSize = 0;
+	u8 *sound = NULL;
+	if(pcm && samples) sound = cwavBuild(pcm, samples, rate, slotSize - newCwavOff, &soundSize);
+	if(!sound)
 	{
-		const u32 room = slotSize - newCwavOff;
-		u32 n = samples;
-		if(dataOff + 0x20 + n * 2 > room) n = (room - dataOff - 0x20) / 2;
-		soundSize = dataOff + 0x20 + n * 2;
-	}
-	u8 *sound = malloc(soundSize);
-	if(!sound) { free(comp); return false; }
-	if(soundSize == cwavSize) memcpy(sound, cwav, cwavSize);
-	else
-	{
-		const u32 n = (soundSize - dataOff - 0x20) / 2;
-		memcpy(sound, cwav, dataOff + 0x20);
-		memcpy(sound + dataOff + 0x20, pcm, n * 2);
-		wr32(sound + 0x0C, soundSize);              // file size
-		wr32(sound + 0x28, soundSize - dataOff);    // DATA block size (reference)
-		wr32(sound + dataOff + 4, soundSize - dataOff);
-		wr32(sound + infoOff + 0x0C, rate);
-		wr32(sound + infoOff + 0x10, 0);            // loop start
-		wr32(sound + infoOff + 0x14, n);            // loop end = length
+		if(newCwavOff + cwavSize > slotSize) { free(comp); return false; }
+		sound = malloc(cwavSize);
+		if(!sound) { free(comp); return false; }
+		memcpy(sound, cwav, cwavSize);
+		soundSize = cwavSize;
 	}
 	memset(slot + 0x88, 0, slotSize - 0x88);
 	memcpy(slot + 0x88, comp, compSize);
@@ -198,7 +229,7 @@ bool bannerRebuild(u8 *slot, u32 slotSize, const u8 *rgba, const s16 *pcm, u32 s
 }
 
 // ---------------------------------------------------------------------------------------------
-// own sound: a WAV file (PCM, 8 or 16 bit, mono or stereo) - mono, at most about 32 kHz, 3 s
+// own sound: a WAV file (PCM, 8 or 16 bit, mono or stereo, 8-48 kHz) - stereo, 32 kHz, at most 3 s
 
 #include <stdio.h>
 
@@ -206,7 +237,15 @@ bool bannerRebuild(u8 *slot, u32 slotSize, const u8 *rgba, const s16 *pcm, u32 s
 #define BANNER_WAV_PATH "sdmc:/3ds/advance_menu/banner.wav"
 #endif
 
-s16 *bannerLoadSound(u32 *samplesOut, u32 *rateOut)
+#define SOUND_RATE 32000u
+
+static s32 sampleAt(const u8 *raw, u32 frame, u32 c, u32 ch, u32 bits)
+{
+	const u8 *p = raw + (frame * ch + (ch == 2 ? c : 0)) * (bits / 8);
+	return bits == 16 ? (s16)(p[0] | p[1] << 8) : ((s32)p[0] - 128) << 8;
+}
+
+s16 *bannerLoadSound(u32 *framesOut, u32 *rateOut)
 {
 	FILE *f = fopen(BANNER_WAV_PATH, "rb");
 	if(!f) return NULL;
@@ -219,48 +258,49 @@ s16 *bannerLoadSound(u32 *samplesOut, u32 *rateOut)
 	while(fread(ck, 1, 8, f) == 8)
 	{
 		const u32 len = rd32(ck + 4);
-		if(!memcmp(ck, "fmt ", 4) && len >= 16)
+		if(!memcmp(ck, "fmt ", 4) && len >= 16 && len < 256)
 		{
-			u8 b[16];
-			if(fread(b, 1, 16, f) != 16) break;
-			fmt = (u16)(b[0] | b[1] << 8); ch = (u16)(b[2] | b[3] << 8);
+			u8 b[256];
+			if(fread(b, 1, len + (len & 1), f) != len + (len & 1)) break;
+			fmt = (u16)(b[0] | b[1] << 8);
+			if(fmt == 0xFFFE && len >= 26) fmt = (u16)(b[24] | b[25] << 8); // WAVE_FORMAT_EXTENSIBLE
+			ch = (u16)(b[2] | b[3] << 8);
 			rate = rd32(b + 4); bits = (u16)(b[14] | b[15] << 8);
-			fseek(f, (long)(len - 16 + (len & 1)), SEEK_CUR);
 		}
 		else if(!memcmp(ck, "data", 4))
 		{
-			if(fmt != 1 || !ch || ch > 2 || (bits != 8 && bits != 16) || rate < 4000) break;
+			if(fmt != 1 || !ch || ch > 2 || (bits != 8 && bits != 16) || rate < 8000 || rate > 48000) break;
 			const u32 frameBytes = ch * bits / 8;
-			u32 frames = len / frameBytes;
-			// above 32 kHz: every 2nd (or 3rd ...) frame, averaged
-			const u32 step = rate > 32000 ? (rate + 16000) / 22050 : 1;
-			const u32 outRate = rate / step;
-			u32 n = frames / step;
-			if(n > outRate * 3) n = outRate * 3;
-			u8 *raw = malloc(n * step * frameBytes);
-			out = malloc(n * sizeof(s16));
-			if(!raw || !out || fread(raw, 1, n * step * frameBytes, f) != n * step * frameBytes)
-			{
-				free(raw); free(out); out = NULL;
-				break;
-			}
+			u32 inFrames = len / frameBytes;
+			if(inFrames > rate * 3) inFrames = rate * 3;
+			if(inFrames < 2) break;
+			u8 *raw = malloc(inFrames * frameBytes);
+			if(!raw) break;
+			if(fread(raw, 1, inFrames * frameBytes, f) != inFrames * frameBytes) { free(raw); break; }
+			// to 32 kHz (linear), at most 3 s
+			u32 n = (u32)((u64)inFrames * SOUND_RATE / rate);
+			if(n > SOUND_RATE * 3) n = SOUND_RATE * 3;
+			out = malloc(n * 2 * sizeof(s16));
+			if(!out) { free(raw); break; }
 			for(u32 i = 0; i < n; i++)
 			{
-				s32 sum = 0;
-				for(u32 k = 0; k < step; k++)
-					for(u32 c = 0; c < ch; c++)
-					{
-						const u8 *p = raw + ((i * step + k) * ch + c) * (bits / 8);
-						sum += bits == 16 ? (s16)(p[0] | p[1] << 8) : ((s32)p[0] - 128) << 8;
-					}
-				out[i] = (s16)(sum / (s32)(step * ch));
+				const u64 pos = (u64)i * rate * 256 / SOUND_RATE; // 8 bit fraction
+				u32 a = (u32)(pos >> 8), w = (u32)(pos & 0xFF);
+				if(a >= inFrames - 1) { a = inFrames - 2; w = 256; }
+				for(u32 c = 0; c < 2; c++)
+				{
+					const s32 v = (sampleAt(raw, a, c, ch, bits) * (s32)(256 - w) + sampleAt(raw, a + 1, c, ch, bits) * (s32)w) / 256;
+					out[i * 2 + c] = (s16)v;
+				}
 			}
 			// a short fade at the end (no click when it is cut)
-			const u32 fade = outRate / 20 < n ? outRate / 20 : n;
-			for(u32 i = 0; i < fade; i++) out[n - 1 - i] = (s16)(out[n - 1 - i] * (s32)i / (s32)fade);
+			const u32 fade = SOUND_RATE / 20 < n ? SOUND_RATE / 20 : n;
+			for(u32 i = 0; i < fade; i++)
+				for(u32 c = 0; c < 2; c++)
+					out[(n - 1 - i) * 2 + c] = (s16)(out[(n - 1 - i) * 2 + c] * (s32)i / (s32)fade);
 			free(raw);
-			*samplesOut = n;
-			*rateOut = outRate;
+			*framesOut = n;
+			*rateOut = SOUND_RATE;
 			break;
 		}
 		else fseek(f, (long)(len + (len & 1)), SEEK_CUR);

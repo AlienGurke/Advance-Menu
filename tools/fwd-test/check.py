@@ -51,9 +51,15 @@ for i in range(10):
         print('banner: cgfx %d bytes (compressed %d of slot %d), cwav %s' % (len(g), wo - co, size, bn[wo:wo+4]))
         if len(g) != 0x1580 + 256 * 128 * 2 or bn[wo:wo+4] != b'CWAV': bad.append('banner')
         cw = bn[wo:]; fs, = struct.unpack_from('<I', cw, 0xC); io, = struct.unpack_from('<I', cw, 0x18); do, = struct.unpack_from('<I', cw, 0x24)
-        rate, le = struct.unpack_from('<I', cw, io + 0xC)[0], struct.unpack_from('<I', cw, io + 0x14)[0]
-        print('sound: %d Hz, %d samples (%.2f s), file %d bytes, ends inside the slot: %s' % (rate, le, le / rate, fs, wo + fs <= size))
-        if do + 0x20 + le * 2 != fs or wo + fs > size or struct.unpack_from('<I', cw, do + 4)[0] != fs - do: bad.append('sound')
+        enc, rate, le, nch = cw[io + 8], struct.unpack_from('<I', cw, io + 0xC)[0], struct.unpack_from('<I', cw, io + 0x14)[0], struct.unpack_from('<I', cw, io + 0x1C)[0]
+        offs = [struct.unpack_from('<I', cw, io + 0x20 + nch * 8 + c * 0x14 + 4)[0] for c in range(nch)]
+        print('sound: %d channels, PCM%d, %d Hz, %d frames (%.2f s), file %d bytes, channel offsets %s, fits: %s' % (nch, 16 if enc == 1 else 8, rate, le, le / rate, fs, offs, wo + fs <= size))
+        # the HOME menu: stereo, at most 3 s (else its default beep)
+        if nch != 2 or enc != 1 or le / rate > 3.0001 or wo % 0x10 or wo + fs > size: bad.append('sound')
+        if do + 0x20 + le * 2 * nch != fs or offs != [0x18 + c * le * 2 for c in range(nch)] or struct.unpack_from('<I', cw, do + 4)[0] != fs - do: bad.append('sound layout')
+        if len(sys.argv) > 3:   # the left channel as a WAV, to listen to
+            import wave
+            o = wave.open(sys.argv[3], 'wb'); o.setnchannels(1); o.setsampwidth(2); o.setframerate(rate); o.writeframes(cw[do + 0x20:do + 0x20 + le * 2]); o.close()
         if len(sys.argv) > 2: open(sys.argv[2], 'wb').write(g)
 print('title id %016X' % tid_prog)
 print('OK' if not bad else 'BAD: ' + ', '.join(bad))
