@@ -39,6 +39,7 @@ int main(void)
 
 	if(res == RES_OK && (res = oafInitAndRun()) == RES_OK)
 	{
+		u32 frames = 0, lowCount = 0;
 		while(1)
 		{
 			hidScanInput();
@@ -48,6 +49,16 @@ int main(void)
 			{
 				reboot = true;
 				break;
+			}
+			// Advance Menu: an empty battery - save and power off before the console cuts the
+			// power (the save is only written on exit). Checked about every 5 s; twice in a row
+			// at 2 % or less, not while charging.
+			if(++frames >= 300)
+			{
+				frames = 0;
+				if(!(extra & KEY_BAT_CHARGING) && MCU_getBatteryLevel() <= 2) lowCount++;
+				else lowCount = 0;
+				if(lowCount >= 2) break;
 			}
 
 			oafUpdate();
