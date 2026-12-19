@@ -76,6 +76,19 @@ static bool readFile(const char *path, Buf *b)
 }
 
 static LightLock g_netLock;
+static bool socReady = false;
+static u32 *socBuf = NULL;
+
+void boxartShutdown(void)
+{
+	// an open soc:U session left behind can hang the HOME menu / Homebrew Launcher on exit
+	if(!socReady) return;
+	curl_global_cleanup();
+	socExit();
+	free(socBuf);
+	socBuf = NULL;
+	socReady = false;
+}
 static volatile bool g_abort = false;
 static bool g_lockReady = false;
 
@@ -95,8 +108,6 @@ static int onProgress(void *p, curl_off_t a, curl_off_t b, curl_off_t c, curl_of
 // -1: no connection or aborted, 0: not there (HTTP 404), 1: ok
 static int downloadLocked(const char *url, Buf *b)
 {
-	static bool socReady = false;
-	static u32 *socBuf = NULL;
 	if(!socReady)
 	{
 		socBuf = memalign(0x1000, 0x100000);

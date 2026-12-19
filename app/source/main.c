@@ -1035,6 +1035,7 @@ int main(void)
 	}
 
 	stopArtThread();
+	if(!g_artThread) boxartShutdown(); // (a download still running keeps it)
 	for(int i = 0; i < g_count; i++) uiPicFree(&g_games[i].icon);
 	uiPicFree(&g_banner);
 	uiPicFree(&g_defBanner);

@@ -14,6 +14,8 @@ int boxartFetch(const char *romName);
 void boxartInit(void);
 // stops a running download (on exit)
 void boxartAbort(void);
+// closes the network (on exit; after the download thread ended)
+void boxartShutdown(void);
 // the 48x48 RGBA HOME menu icon (the box art; without: a cartridge); art may be NULL
 void boxartMakeIcon(u8 *icon, const u8 *art, int w, int h);
 // the 256x128 RGBA banner: a large cartridge with the box art as its label
