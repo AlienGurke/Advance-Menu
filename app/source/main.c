@@ -461,14 +461,18 @@ static void artThread(void *arg)
 	g_artRunning = false;
 }
 
+// which games have box art in the cache - before the picture thread starts (it would else take
+// them all for games without box art)
+static void readArtStates(void)
+{
+	for(int i = 0; i < g_count; i++) g_games[i].art = boxartCached(g_games[i].base) ? ART_CACHED : ART_UNKNOWN;
+}
+
 static void startArtThread(void)
 {
 	int todo = 0;
 	for(int i = 0; i < g_count; i++)
-	{
-		g_games[i].art = boxartCached(g_games[i].base) ? ART_CACHED : ART_UNKNOWN;
 		if(g_games[i].art == ART_UNKNOWN) todo++;
-	}
 	if(!todo) return;
 	u32 wifi = 0;
 	if(R_FAILED(ACU_GetWifiStatus(&wifi)) || !wifi) { g_artOffline = true; return; }
@@ -1145,6 +1149,7 @@ int main(void)
 	scanGames();
 	readPlayLog();
 	syncPlayTime();
+	readArtStates();
 	startPicThread();
 	startArtThread();
 	hidSetRepeatParameters(15, 4);
