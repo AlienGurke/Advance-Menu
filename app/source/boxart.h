@@ -23,6 +23,10 @@ void boxartMakeBanner(u8 *banner, const u8 *art, int w, int h);
 // the 48x48 icon and the 256x128 banner of a game (either may be NULL): from the SD
 // (icons/, banners/) or made once from the box art in the cache; false: no box art
 bool boxartPictures(const char *romName, u8 *icon, u8 *banner);
+// icon and banner already on the SD
+bool boxartPrepared(const char *romName);
+// puts them on the SD if they are not there (made from the box art); false: no box art
+bool boxartPrepare(const char *romName);
 // the 48x48 icon from the box art in the cache (kept small on the SD for the next time);
 // false: no box art yet - the plain cartridge icon
 bool boxartIcon(const char *romName, u8 *icon);

@@ -235,8 +235,10 @@ static bool readExact(const char *file, u8 *buf, size_t n, const char *magic)
 
 static void writeExact(const char *file, const u8 *buf, size_t n, const char *magic)
 {
-	char tmp[340];
-	snprintf(tmp, sizeof(tmp), "%s.part", file);
+	char tmp[360];
+	u32 id = 0;
+	svcGetThreadId(&id, CUR_THREAD_HANDLE);
+	snprintf(tmp, sizeof(tmp), "%s.%lu.part", file, (unsigned long)id); // own name per thread
 	FILE *f = fopen(tmp, "wb");
 	if(!f) return;
 	bool ok = (!magic || fwrite(magic, 1, 4, f) == 4) && fwrite(buf, 1, n, f) == n;
@@ -249,10 +251,37 @@ static bool picturesLocked(const char *romName, u8 *icon, u8 *banner);
 
 bool boxartPictures(const char *romName, u8 *icon, u8 *banner)
 {
-	boxartInit();
-	LightLock_Lock(&g_fileLock);
-	const bool ok = picturesLocked(romName, icon, banner);
-	LightLock_Unlock(&g_fileLock);
+	return picturesLocked(romName, icon, banner);
+}
+
+static void pictureFiles(const char *romName, char *iconFile, char *bannerFile, size_t size)
+{
+	char name[256];
+	thumbName(name, sizeof(name), romName);
+	snprintf(iconFile, size, ICON_DIR "/%s.rgba", name);
+	snprintf(bannerFile, size, BANNER_DIR "/%s.rgba", name);
+}
+
+bool boxartPrepared(const char *romName)
+{
+	char iconFile[320], bannerFile[320];
+	pictureFiles(romName, iconFile, bannerFile, sizeof(iconFile));
+	struct stat st;
+	if(stat(iconFile, &st) != 0 || stat(bannerFile, &st) != 0) return false;
+	FILE *f = fopen(bannerFile, "rb");
+	char head[4] = {0};
+	const bool ok = f && fread(head, 1, 4, f) == 4 && memcmp(head, BANNER_MAGIC, 4) == 0;
+	if(f) fclose(f);
+	return ok;
+}
+
+bool boxartPrepare(const char *romName)
+{
+	if(boxartPrepared(romName)) return true;
+	u8 *icon = malloc(48 * 48 * 4), *banner = malloc(256 * 128 * 4);
+	const bool ok = icon && banner && picturesLocked(romName, icon, banner);
+	free(icon);
+	free(banner);
 	return ok;
 }
 
