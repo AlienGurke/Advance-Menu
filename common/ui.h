@@ -34,7 +34,7 @@ void uiPicDraw(const UiPic *p, float x, float y, float scale);
 
 void uiRect(float x, float y, float w, float h, u32 colour);
 void uiGradient(float x, float y, float w, float h, u32 top, u32 bottom);
-// a rectangle with rounded corners (radius r)
+// a rectangle with rounded corners (radius r); opaque colours only - its parts overlap
 void uiRound(float x, float y, float w, float h, float r, u32 colour);
 
 enum { UI_LEFT = 0, UI_CENTRE = 1, UI_RIGHT = 2 };

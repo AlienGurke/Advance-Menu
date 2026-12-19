@@ -39,7 +39,7 @@
 #define C_YELLOW    C2D_Color32(0xF2, 0xC9, 0x4C, 0xFF)
 #define C_BAR       C2D_Color32(0x0B, 0x0C, 0x14, 0xFF)
 #define C_PANEL     C2D_Color32(0x2B, 0x2E, 0x48, 0xFF)
-#define C_FRAME     C2D_Color32(0xFF, 0xFF, 0xFF, 0xE0)
+#define C_FRAME     C2D_Color32(0xF2, 0xF3, 0xF8, 0xFF)
 #define C_SHADE     C2D_Color32(0x00, 0x00, 0x00, 0xA0)
 
 enum { ART_UNKNOWN = 0, ART_CACHED = 1, ART_MISSING = 2 };
@@ -542,8 +542,9 @@ static void drawTop(int sel)
 	uiText(t, SCREEN_TOP_W / 2, 192, 0.47f, C_DIM, UI_CENTRE, SCREEN_TOP_W - 24);
 	if(g->fwd)
 	{
-		const float w = uiTextWidth("Auf dem HOME-Bildschirm", 0.42f) + 20;
-		uiRound((SCREEN_TOP_W - w) / 2, 213, w, 18, 9, C2D_Color32(0x6F, 0xD0, 0x8C, 0x40));
+		// opaque: uiRound's parts overlap (see-through colours would show darker circles)
+		const float w = uiTextWidth("Auf dem HOME-Bildschirm", 0.42f) + 36;
+		uiRound((SCREEN_TOP_W - w) / 2, 212, w, 20, 10, C2D_Color32(0x24, 0x40, 0x36, 0xFF));
 		uiText("Auf dem HOME-Bildschirm", SCREEN_TOP_W / 2, 214, 0.42f, C_GREEN, UI_CENTRE, 0);
 	}
 	if(g_artRunning)
