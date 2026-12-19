@@ -531,8 +531,9 @@ static void choreThread(void *arg)
 {
 	(void)arg;
 	bool played = false;
-	// the picture folder while the first downloads run (creating it can take seconds)
-	if(g_artRunning) boxartMakeDirs();
+	// (the picture folder is made with the first picture: by then both connections are set up;
+	// making it takes seconds and the SD answers nothing else meanwhile, not even the
+	// certificates a new connection reads)
 	while(!g_choreQuit)
 	{
 		if(g_saveSettingsNow) { g_saveSettingsNow = false; saveSettings(); }
