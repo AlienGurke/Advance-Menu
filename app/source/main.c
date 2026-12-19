@@ -899,8 +899,12 @@ int main(void)
 		stable++;
 		g_scroll += (sel - g_scroll) * 0.35f;
 		if(fabsf(sel - g_scroll) < 0.01f) g_scroll = sel;
+		// pictures are changed only here: the previous frame is finished (no texture in use)
+		uiFrameBegin();
 		updatePictures(sel, stable);
-		frame(sel, NULL);
+		drawTop(sel);
+		drawBottom(sel, NULL);
+		uiFrameEnd();
 	}
 
 	stopArtThread();
