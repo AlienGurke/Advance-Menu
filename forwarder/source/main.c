@@ -72,7 +72,9 @@ static void loadIcon(const char *rom)
 	u8 *px = malloc(48 * 48 * 4);
 	if(!px) return;
 	bool ok = false;
-	snprintf(path, sizeof(path), "sdmc:/3ds/advance_menu/cache/%s.bin", base);
+	u32 hash = 2166136261u; // the app's name for it (FNV-1a)
+	for(const u8 *p = (const u8 *)base; *p; p++) hash = (hash ^ *p) * 16777619u;
+	snprintf(path, sizeof(path), "sdmc:/3ds/advance_menu/cache/%08lX.BIN", (unsigned long)hash);
 	FILE *f = fopen(path, "rb");
 	if(f)
 	{

@@ -170,7 +170,7 @@ static int download(const char *url, Buf *b)
 }
 
 // ---------------------------------------------------------------------------------------------
-// pictures on the SD: one file per game, sdmc:/3ds/advance_menu/cache/<name>.bin =
+// pictures on the SD: one file per game, sdmc:/3ds/advance_menu/cache/<hash>.BIN =
 // "AMC1" + icon (48x48 RGBA) + banner (256x128 RGBA) + "END1". Made once from the box art
 // (downloaded into memory - the PNG itself is not kept). Written in one go into a file created
 // at its full size: the 3DS takes seconds to grow a file piece by piece on large SD cards.
@@ -182,11 +182,15 @@ static int download(const char *url, Buf *b)
 #define BANNER_BYTES (256 * 128 * 4)
 #define CACHE_BYTES  (4 + ICON_BYTES + BANNER_BYTES + 4)
 
+// a short 8.3 name (FNV-1a of the box art name): long names cost the 3DS file system extra
+// directory entries on every change
 static void cachePath(char *file, size_t size, const char *romName)
 {
 	char name[256];
 	thumbName(name, sizeof(name), romName);
-	snprintf(file, size, CACHE_DIR "/%s.bin", name);
+	u32 h = 2166136261u;
+	for(const u8 *p = (const u8 *)name; *p; p++) h = (h ^ *p) * 16777619u;
+	snprintf(file, size, CACHE_DIR "/%08lX.BIN", (unsigned long)h);
 }
 
 // box art PNG of older versions (sdmc:/3ds/advance_menu/boxart/<name>.png)
