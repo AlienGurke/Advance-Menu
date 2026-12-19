@@ -587,7 +587,7 @@ bool boxartBench(const char *romName, double *ms)
 	if(cached)
 	{
 		t = svcGetSystemTick();
-		writeWhole("sdmc:/3ds/advance_menu/bench.bin", buf, CACHE_BYTES);
+		boxartWriteWhole("sdmc:/3ds/advance_menu/bench.bin", buf, CACHE_BYTES);
 		remove("sdmc:/3ds/advance_menu/bench.bin");
 		ms[3] = msSince(t);
 	}
