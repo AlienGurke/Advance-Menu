@@ -33,3 +33,45 @@ jobs:
         with:
           name: Advance-Menu
           path: out
+
+  app:
+    name: app (3dsx)
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make -C app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-build
+          path: |
+            app/AdvanceMenu.3dsx
+            app/AdvanceMenu.elf
+
+  # makerom needs a newer glibc than the devkitPro container has
+  app-cia:
+    name: app (cia)
+    needs: app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-build
+          path: app
+      - name: Cache makerom/bannertool
+        uses: actions/cache@v4
+        with:
+          path: app/cia/.tools
+          key: cia-tools-v1
+      - name: Build .cia
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh app/cia/build-cia.sh app/AdvanceMenu.elf AdvanceMenu.cia
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Advance-Menu-App
+          path: |
+            AdvanceMenu.cia
+            app/AdvanceMenu.3dsx
