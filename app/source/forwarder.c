@@ -183,6 +183,15 @@ static void patchSmdh(u8 *smdh, const char *title, const u8 *icon48)
 	writeIcon(smdh + 0x24C0, icon48, 48);
 }
 
+void fwdMakeSmdh(u8 *smdh, const char *title, const u8 *icon48)
+{
+	memset(smdh, 0, 0x36C0);
+	memcpy(smdh, "SMDH", 4);
+	patchSmdh(smdh, title, icon48);
+}
+
+u32 fwdCrc32(const char *s) { return crc32(s); }
+
 // ---------------------------------------------------------------------------------------------
 
 bool fwdInstall(const char *romPath, const char *title, const u8 *icon48, const u8 *banner, u64 *tidOut, char *err,

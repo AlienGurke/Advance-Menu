@@ -9,3 +9,6 @@ bool fwdFind(const char *romPath, u64 *tid);
 bool fwdInstall(const char *romPath, const char *title, const u8 *icon48, const u8 *banner, u64 *tid, char *err,
                 size_t errSize);
 bool fwdRemove(u64 tid, char *err, size_t errSize);
+// an SMDH (0x36C0 bytes: name in all languages, 24x24 and 48x48 icon)
+void fwdMakeSmdh(u8 *smdh, const char *title, const u8 *icon48);
+u32 fwdCrc32(const char *s);

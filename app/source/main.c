@@ -157,11 +157,23 @@ static void dayToDate(s32 z, int *y, int *m, int *d)
 }
 
 // playlog.txt of the FIRM: "YYYY-MM-DD hh:mm:ss;YYYY-MM-DD hh:mm:ss;path" per session
+typedef struct
+{
+	char *file;   // ROM file name (without the folder)
+	u32 start;    // local time, seconds since 2000-01-01 (as the 3DS counts)
+	u32 seconds;
+	int game;     // index in g_games, -1: not in the list (any more)
+} PlaySession;
+
+static PlaySession *g_sessions = NULL;
+static int g_sessionCount = 0;
+
 static void readPlayLog(void)
 {
 	FILE *f = fopen(PLAYLOG_PATH, "rb");
 	if(!f) return;
 	char line[400];
+	int cap = 0;
 	while(fgets(line, sizeof(line), f))
 	{
 		int y0, mo0, d0, h0, mi0, s0, y1, mo1, d1, h1, mi1, s1, n = 0;
@@ -172,19 +184,212 @@ static void readPlayLog(void)
 		path[strcspn(path, "\r\n")] = 0;
 		const char *slash = strrchr(path, '/');
 		const char *file = slash ? slash + 1 : path;
+		if(!*file || y0 < 2000 || y1 < 2000) continue;
 		const s32 day0 = dayNumber(y0, mo0, d0), day1 = dayNumber(y1, mo1, d1);
-		const s64 t0 = (s64)day0 * 86400 + h0 * 3600 + mi0 * 60 + s0;
-		const s64 t1 = (s64)day1 * 86400 + h1 * 3600 + mi1 * 60 + s1;
+		const s64 t0 = (s64)(day0 - 10957) * 86400 + h0 * 3600 + mi0 * 60 + s0; // since 2000
+		const s64 t1 = (s64)(day1 - 10957) * 86400 + h1 * 3600 + mi1 * 60 + s1;
+		if(t1 <= t0 || t1 - t0 >= 24 * 3600) continue; // a wrong clock: not counted
+		if(g_sessionCount == cap)
+		{
+			cap = cap ? cap * 2 : 64;
+			PlaySession *ns = realloc(g_sessions, cap * sizeof(PlaySession));
+			if(!ns) break;
+			g_sessions = ns;
+		}
+		PlaySession *ps = &g_sessions[g_sessionCount];
+		ps->file = strdup(file);
+		if(!ps->file) break;
+		ps->start = (u32)t0;
+		ps->seconds = (u32)(t1 - t0);
+		ps->game = -1;
 		for(int i = 0; i < g_count; i++)
 		{
 			Game *g = &g_games[i];
 			if(strcasecmp(g->file, file) != 0) continue;
-			if(t1 > t0 && t1 - t0 < 24 * 3600) g->playSecs += (u32)(t1 - t0); // a wrong clock: not counted
+			ps->game = i;
+			g->playSecs += ps->seconds;
 			if((u32)(day1 + 1) > g->lastDay) g->lastDay = (u32)(day1 + 1);
 			break;
 		}
+		g_sessionCount++;
 	}
 	fclose(f);
+}
+
+// ---------------------------------------------------------------------------------------------
+// play time for Dashboard-Link: sdmc:/3ds/3DS-Link/activity/3ds-<console id>/gba.bin (the same
+// format as the emulators' azahar.bin / melonds.bin) and icons/<title id>.smdh (name and icon)
+
+#define ACT_ROOT "sdmc:/3ds/3DS-Link/activity"
+
+// a title ID of our own for a GBA game: "GBA\0" + the game code, or "GBA-" + crc32 of the file
+// name when the ROM has no usable code
+static u64 gbaTid(const char *file, const char *code)
+{
+	bool ok = code && strlen(code) == 4;
+	for(int i = 0; ok && i < 4; i++)
+		ok = (code[i] >= 'A' && code[i] <= 'Z') || (code[i] >= '0' && code[i] <= '9');
+	if(ok) return (u64)0x47424100 << 32 | (u32)code[0] << 24 | (u32)code[1] << 16 | (u32)code[2] << 8 | (u32)code[3];
+	char lower[256];
+	size_t i = 0;
+	for(; file[i] && i + 1 < sizeof(lower); i++) lower[i] = (file[i] >= 'A' && file[i] <= 'Z') ? file[i] + 32 : file[i];
+	lower[i] = 0;
+	return (u64)0x4742412D << 32 | fwdCrc32(lower);
+}
+
+// this console's folder, as 3DS Link names it
+static bool activityDir(char *dir, size_t size)
+{
+	unsigned long long id = 0;
+	FILE *f = fopen(ACT_ROOT "/console.txt", "r");
+	if(f)
+	{
+		char line[96];
+		while(fgets(line, sizeof(line), f))
+			if(sscanf(line, "id=%llx", &id) == 1) break;
+		fclose(f);
+	}
+	if(!id && R_SUCCEEDED(cfguInit()))
+	{
+		u64 hash = 0;
+		if(R_SUCCEEDED(CFGU_GenHashConsoleUnique(0x3D5A, &hash))) id = hash;
+		cfguExit();
+	}
+	if(!id) return false;
+	mkdir("sdmc:/3ds", 0777);
+	mkdir("sdmc:/3ds/3DS-Link", 0777);
+	mkdir(ACT_ROOT, 0777);
+	snprintf(dir, size, ACT_ROOT "/3ds-%016llX", id);
+	mkdir(dir, 0777);
+	return true;
+}
+
+static void wr32le(u8 *p, u32 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24); }
+static u32 rd32le(const u8 *p) { return p[0] | p[1] << 8 | p[2] << 16 | (u32)p[3] << 24; }
+
+static void writeSmdhFor(const char *dir, u64 tid, const char *file, const Game *g)
+{
+	char path[200];
+	snprintf(path, sizeof(path), "%s/icons", dir);
+	mkdir(path, 0777);
+	snprintf(path, sizeof(path), "%s/icons/%016llX.smdh", dir, (unsigned long long)tid);
+	u8 icon[48 * 48 * 4];
+	char base[256], name[128];
+	snprintf(base, sizeof(base), "%s", file);
+	char *dot = strrchr(base, '.');
+	if(dot) *dot = 0;
+	const bool art = boxartIcon(base, icon);
+	if(!art) boxartMakeIcon(icon, NULL, 0, 0);
+	homeTitle(name, sizeof(name), g ? g->base : base);
+	u8 *smdh = malloc(0x36C0), *old = malloc(0x36C0);
+	if(!smdh || !old) { free(smdh); free(old); return; }
+	fwdMakeSmdh(smdh, name, icon);
+	FILE *f = fopen(path, "rb");
+	bool same = false, exists = false;
+	if(f)
+	{
+		exists = true;
+		same = fread(old, 1, 0x36C0, f) == 0x36C0 && memcmp(old, smdh, 0x36C0) == 0;
+		fclose(f);
+	}
+	// a plain icon does not replace one with box art (the box art may be gone from the cache)
+	if(!same && (art || !exists))
+	{
+		char tmp[210];
+		snprintf(tmp, sizeof(tmp), "%s.part", path);
+		f = fopen(tmp, "wb");
+		bool ok = f && fwrite(smdh, 1, 0x36C0, f) == 0x36C0;
+		if(f) ok = fclose(f) == 0 && ok;
+		if(ok) { remove(path); ok = rename(tmp, path) == 0; }
+		if(!ok) remove(tmp);
+	}
+	free(smdh);
+	free(old);
+}
+
+static void syncPlayTime(void)
+{
+	if(!g_sessionCount) return;
+	char dir[128], path[160];
+	if(!activityDir(dir, sizeof(dir))) return;
+	snprintf(path, sizeof(path), "%s/gba.bin", dir);
+
+	// what it has already (title ID + start); a file that does not start with the header is
+	// never touched
+	u8 *have = NULL;
+	u32 haveCount = 0;
+	FILE *f = fopen(path, "rb");
+	if(f)
+	{
+		u8 head[16];
+		if(fread(head, 1, 16, f) != 16 || memcmp(head, "3DSLPCPL", 8) != 0 || rd32le(head + 12) != 32) { fclose(f); return; }
+		fseek(f, 0, SEEK_END);
+		const long size = ftell(f);
+		haveCount = size > 16 ? (u32)((size - 16) / 32) : 0;
+		have = haveCount ? malloc(haveCount * 32) : NULL;
+		fseek(f, 16, SEEK_SET);
+		if(haveCount && (!have || fread(have, 32, haveCount, f) != haveCount)) { fclose(f); free(have); return; }
+		fclose(f);
+	}
+
+	u8 *add = malloc(g_sessionCount * 32);
+	u32 addCount = 0;
+	for(int i = 0; add && i < g_sessionCount; i++)
+	{
+		const PlaySession *ps = &g_sessions[i];
+		const Game *g = ps->game >= 0 ? &g_games[ps->game] : NULL;
+		const u64 tid = gbaTid(ps->file, g ? g->code : NULL);
+		bool known = false;
+		for(u32 k = 0; k < haveCount && !known; k++)
+			known = rd32le(have + k * 32) == (u32)tid && rd32le(have + k * 32 + 4) == (u32)(tid >> 32) &&
+			        rd32le(have + k * 32 + 8) == ps->start;
+		for(u32 k = 0; k < addCount && !known; k++)
+			known = rd32le(add + k * 32) == (u32)tid && rd32le(add + k * 32 + 8) == ps->start &&
+			        rd32le(add + k * 32 + 4) == (u32)(tid >> 32);
+		if(known) continue;
+		u8 *e = add + addCount * 32;
+		memset(e, 0, 32);
+		wr32le(e, (u32)tid);
+		wr32le(e + 4, (u32)(tid >> 32));
+		wr32le(e + 8, ps->start);
+		wr32le(e + 12, ps->seconds);
+		e[0x14] = 2; // ended normally
+		addCount++;
+	}
+	if(addCount)
+	{
+		f = fopen(path, have || haveCount ? "ab" : "wb");
+		if(f && !haveCount && ftell(f) == 0)
+		{
+			u8 head[16];
+			memcpy(head, "3DSLPCPL", 8);
+			wr32le(head + 8, 2);
+			wr32le(head + 12, 32);
+			fwrite(head, 1, 16, f);
+		}
+		if(f)
+		{
+			fwrite(add, 32, addCount, f);
+			fclose(f);
+		}
+	}
+	free(add);
+	free(have);
+
+	// names and icons, one per game
+	for(int i = 0; i < g_sessionCount; i++)
+	{
+		const PlaySession *ps = &g_sessions[i];
+		const Game *g = ps->game >= 0 ? &g_games[ps->game] : NULL;
+		const u64 tid = gbaTid(ps->file, g ? g->code : NULL);
+		bool done = false;
+		for(int k = 0; k < i && !done; k++)
+		{
+			const Game *gk = g_sessions[k].game >= 0 ? &g_games[g_sessions[k].game] : NULL;
+			done = gbaTid(g_sessions[k].file, gk ? gk->code : NULL) == tid;
+		}
+		if(!done) writeSmdhFor(dir, tid, ps->file, g);
+	}
 }
 
 static void playText(char *out, size_t size, const Game *g)
@@ -597,6 +802,7 @@ int main(void)
 	removeAutoboot();
 	scanGames();
 	readPlayLog();
+	syncPlayTime();
 	startArtThread();
 	hidSetRepeatParameters(15, 4);
 
