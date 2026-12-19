@@ -242,7 +242,7 @@ static void stopArtThread(void)
 	if(!g_artThread) return;
 	g_artQuit = true;
 	boxartAbort();
-	threadJoin(g_artThread, 5000000000ULL);
+	if(R_FAILED(threadJoin(g_artThread, 5000000000ULL))) return; // still in a download: left running
 	threadFree(g_artThread);
 	g_artThread = NULL;
 }
@@ -317,7 +317,7 @@ static void drawTop(int sel)
 	uiBeginTop(C_BG_BOT);
 	uiGradient(0, 0, SCREEN_TOP_W, SCREEN_H, C_BG_TOP, C_BG_BOT);
 	uiText("Advance Menu", 14, 8, 0.55f, C_TEXT, UI_LEFT, 0);
-	char t[64];
+	char t[128];
 	snprintf(t, sizeof(t), "%d %s", g_count, g_count == 1 ? "Spiel" : "Spiele");
 	uiText(t, SCREEN_TOP_W - 14, 10, 0.45f, C_DIM, UI_RIGHT, 0);
 	uiRect(14, 30, SCREEN_TOP_W - 28, 1, C2D_Color32(0x8C, 0x7C, 0xF0, 0x60));
