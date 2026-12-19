@@ -587,9 +587,11 @@ static void startArtThread(void)
 	g_artWorkers = ART_WORKERS; // (each one counts itself out when it ends)
 	for(int i = 0; i < ART_WORKERS; i++)
 	{
+		// one on each free core (setting up a connection is work for the CPU)
 		Thread t = NULL;
-		if(n3ds) t = threadCreate(artThread, NULL, 64 * 1024, prio, 2, false);
-		if(!t) t = threadCreate(artThread, NULL, 64 * 1024, prio, 1, false);
+		const int first = n3ds && i == 0 ? 2 : 1, second = first == 2 ? 1 : (n3ds ? 2 : 1);
+		t = threadCreate(artThread, NULL, 64 * 1024, prio, first, false);
+		if(!t) t = threadCreate(artThread, NULL, 64 * 1024, prio, second, false);
 		if(!t) t = threadCreate(artThread, NULL, 64 * 1024, prio + 2, -2, false);
 		g_artThreads[i] = t;
 		if(t) started++;

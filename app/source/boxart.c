@@ -179,6 +179,13 @@ static int downloadLocked(int slot, const char *url, Buf *b)
 	long code = 0;
 	curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
 	if(res != CURLE_OK) { curl_easy_cleanup(c); g_curl[slot] = NULL; } // a broken connection: new next time
+	double tDns = 0, tTcp = 0, tTls = 0, tFirst = 0;
+	curl_easy_getinfo(c, CURLINFO_NAMELOOKUP_TIME, &tDns);
+	curl_easy_getinfo(c, CURLINFO_CONNECT_TIME, &tTcp);
+	curl_easy_getinfo(c, CURLINFO_APPCONNECT_TIME, &tTls);
+	curl_easy_getinfo(c, CURLINFO_STARTTRANSFER_TIME, &tFirst);
+	dlog("download %d: name %.0f, connect %.0f, TLS %.0f, first byte %.0f ms", slot, tDns * 1000, tTcp * 1000,
+	     tTls * 1000, tFirst * 1000);
 	dlog("download %d: curl %d, HTTP %ld, %u bytes, %.0f ms", slot, (int)res, code, (unsigned)b->len, dlogMs() - t0);
 	if(res == CURLE_OK && code == 200 && b->len > 8) return 1;
 	return res == CURLE_OK && code == 404 ? 0 : -1;
