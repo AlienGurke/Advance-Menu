@@ -83,9 +83,12 @@ static bool readFile(const char *path, Buf *b)
 	return b->len == (size_t)len;
 }
 
-static LightLock g_netLock;
-static void *g_curl = NULL; // one connection for all downloads: the TLS handshake and the
-                            // certificates only once (on the 3DS that takes seconds)
+// two connections (two downloads at once), each kept for all its downloads: the TLS handshake
+// and the certificates only once per connection (on the 3DS that takes seconds)
+#define NET_SLOTS 2
+static LightLock g_netLock;              // setting up the network (once)
+static LightLock g_slotLock[NET_SLOTS];  // one download per connection at a time
+static void *g_curl[NET_SLOTS];
 static bool socReady = false;
 static u32 *socBuf = NULL;
 
@@ -93,8 +96,11 @@ void boxartShutdown(void)
 {
 	// an open soc:U session left behind can hang the HOME menu / Homebrew Launcher on exit
 	if(!socReady) return;
-	if(g_curl) curl_easy_cleanup(g_curl);
-	g_curl = NULL;
+	for(int i = 0; i < NET_SLOTS; i++)
+	{
+		if(g_curl[i]) curl_easy_cleanup(g_curl[i]);
+		g_curl[i] = NULL;
+	}
 	curl_global_cleanup();
 	socExit();
 	free(socBuf);
@@ -109,7 +115,13 @@ static LightLock g_writeLock; // set up in boxartInit (before any thread)
 
 void boxartInit(void)
 {
-	if(!g_lockReady) { LightLock_Init(&g_netLock); LightLock_Init(&g_writeLock); g_lockReady = true; }
+	if(!g_lockReady)
+	{
+		LightLock_Init(&g_netLock);
+		LightLock_Init(&g_writeLock);
+		for(int i = 0; i < NET_SLOTS; i++) LightLock_Init(&g_slotLock[i]);
+		g_lockReady = true;
+	}
 }
 
 void boxartAbort(void) { g_abort = true; }
@@ -122,16 +134,26 @@ static int onProgress(void *p, curl_off_t a, curl_off_t b, curl_off_t c, curl_of
 }
 
 // -1: no connection or aborted, 0: not there (HTTP 404), 1: ok
-static int downloadLocked(const char *url, Buf *b)
+static bool netUp(void)
 {
+	LightLock_Lock(&g_netLock);
 	if(!socReady)
 	{
 		socBuf = memalign(0x1000, 0x100000);
-		if(!socBuf || R_FAILED(socInit(socBuf, 0x100000))) { free(socBuf); socBuf = NULL; return -1; }
-		curl_global_init(CURL_GLOBAL_ALL);
-		socReady = true;
+		if(socBuf && R_SUCCEEDED(socInit(socBuf, 0x100000)))
+		{
+			curl_global_init(CURL_GLOBAL_ALL);
+			socReady = true;
+		}
+		else { free(socBuf); socBuf = NULL; }
 	}
-	if(!g_curl)
+	LightLock_Unlock(&g_netLock);
+	return socReady;
+}
+
+static int downloadLocked(int slot, const char *url, Buf *b)
+{
+	if(!g_curl[slot])
 	{
 		CURL *n = curl_easy_init();
 		if(!n) return -1;
@@ -147,17 +169,17 @@ static int downloadLocked(const char *url, Buf *b)
 		struct stat st;
 		if(stat("sdmc:/config/ssl/cacert.pem", &st) == 0) curl_easy_setopt(n, CURLOPT_CAINFO, "sdmc:/config/ssl/cacert.pem");
 		else curl_easy_setopt(n, CURLOPT_SSL_VERIFYPEER, 0L); // only a picture; no certificates on the SD
-		g_curl = n;
+		g_curl[slot] = n;
 	}
-	CURL *c = g_curl;
+	CURL *c = g_curl[slot];
 	curl_easy_setopt(c, CURLOPT_URL, url);
 	curl_easy_setopt(c, CURLOPT_WRITEDATA, b);
 	const double t0 = dlogMs();
 	const CURLcode res = curl_easy_perform(c);
 	long code = 0;
 	curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-	if(res != CURLE_OK) { curl_easy_cleanup(c); g_curl = NULL; } // a broken connection: new next time
-	dlog("download: curl %d, HTTP %ld, %u bytes, %.0f ms", (int)res, code, (unsigned)b->len, dlogMs() - t0);
+	if(res != CURLE_OK) { curl_easy_cleanup(c); g_curl[slot] = NULL; } // a broken connection: new next time
+	dlog("download %d: curl %d, HTTP %ld, %u bytes, %.0f ms", slot, (int)res, code, (unsigned)b->len, dlogMs() - t0);
 	if(res == CURLE_OK && code == 200 && b->len > 8) return 1;
 	return res == CURLE_OK && code == 404 ? 0 : -1;
 }
@@ -166,9 +188,14 @@ static int download(const char *url, Buf *b)
 {
 	if(g_abort) return -1;
 	boxartInit();
-	LightLock_Lock(&g_netLock);
-	const int r = downloadLocked(url, b);
-	LightLock_Unlock(&g_netLock);
+	if(!netUp()) return -1;
+	// a free connection (else wait for the first)
+	int slot = -1;
+	for(int i = 0; i < NET_SLOTS && slot < 0; i++)
+		if(LightLock_TryLock(&g_slotLock[i]) == 0) slot = i;
+	if(slot < 0) { slot = 0; LightLock_Lock(&g_slotLock[0]); }
+	const int r = downloadLocked(slot, url, b);
+	LightLock_Unlock(&g_slotLock[slot]);
 	return r;
 }
 

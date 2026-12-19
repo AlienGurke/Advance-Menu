@@ -44,7 +44,7 @@
 #define C_FRAME     C2D_Color32(0xF2, 0xF3, 0xF8, 0xFF)
 #define C_SHADE     C2D_Color32(0x00, 0x00, 0x00, 0xA0)
 
-enum { ART_UNKNOWN = 0, ART_CACHED = 1, ART_MISSING = 2 };
+enum { ART_UNKNOWN = 0, ART_CACHED = 1, ART_MISSING = 2, ART_LOADING = 3 };
 
 typedef struct
 {
@@ -63,6 +63,7 @@ typedef struct
 	bool busy;                // a picture thread works on it
 	bool prepared;            // icon and banner are on the SD (made from the box art)
 	u8 *fresh;                // just downloaded: the pictures in memory until they are on the SD
+	volatile bool toStore;    // fresh still to be written (by the chore thread)
 } Game;
 
 enum { ICON_NONE = 0, ICON_WORKING, ICON_TILED, ICON_DONE };
@@ -94,8 +95,13 @@ static volatile bool g_picQuit = false;
 static volatile int g_wantSel = 0;
 
 // box art downloads in the background
-static Thread g_artThread = NULL;
+#define ART_WORKERS 2 // two downloads at once: on the 3DS a download is mostly waiting
+static Thread g_artThreads[ART_WORKERS];
+static volatile int g_artWorkers = 0;   // download threads still at work
+static volatile int g_storePending = 0; // downloaded pictures not yet on the SD
 static volatile bool g_artQuit = false, g_artRunning = false, g_artOffline = false;
+static volatile bool g_artFailed = false;
+static Thread g_choreThread = NULL; // writes the downloaded pictures (see choreThread)
 static volatile int g_artDone = 0, g_artTodo = 0;
 
 typedef struct
@@ -430,50 +436,83 @@ static void playText(char *out, size_t size, const Game *g)
 static void artThread(void *arg)
 {
 	(void)arg;
-	int failures = 0;
 	u8 *image = malloc(BOXART_IMAGE_BYTES);
-	while(!g_artQuit && image)
+	while(!g_artQuit && !g_artFailed && image)
 	{
-		// the game nearest to the selection first
+		// not too far ahead of the SD (every waiting picture is 144 KB of memory)
+		if(g_storePending >= 8) { svcSleepThread(50000000LL); continue; }
+		// the game nearest to the selection first (taken under the lock: never two at one game)
 		const int sel = g_wantSel;
 		int pick = -1;
+		LightLock_Lock(&g_picLock);
 		for(int d = 0; d < g_count && pick < 0; d++)
 		{
 			if(sel + d < g_count && g_games[sel + d].art == ART_UNKNOWN) pick = sel + d;
 			else if(sel - d >= 0 && g_games[sel - d].art == ART_UNKNOWN) pick = sel - d;
 		}
+		if(pick >= 0) g_games[pick].art = ART_LOADING;
+		LightLock_Unlock(&g_picLock);
 		if(pick < 0) break;
 		Game *g = &g_games[pick];
 		dlog("box art: download game %d (%.30s)", pick, g->name);
-		const int r = boxartFetchMem(g->base, image);
+		int r = boxartFetchMem(g->base, image);
+		if(r < 0 && !g_artQuit && !g_artFailed)
+		{
+			svcSleepThread(2000000000LL); // once more after a moment
+			r = g_artQuit ? -1 : boxartFetchMem(g->base, image);
+		}
 		if(r == 1)
 		{
-			failures = 0;
-			// on the screen at once (the picture threads take it from memory), onto the SD after
-			u8 *copy = malloc(BOXART_IMAGE_BYTES);
+			// on the screen at once (the picture threads take it from memory); the chore thread
+			// writes it to the SD (a download never waits for the SD)
+			u8 *copy = g_choreThread ? malloc(BOXART_IMAGE_BYTES) : NULL;
 			if(copy) memcpy(copy, image, BOXART_IMAGE_BYTES);
+			else boxartStore(g->base, image); // (no memory or no chore thread: written here)
 			LightLock_Lock(&g_picLock);
 			g->fresh = copy;
+			g->toStore = copy != NULL;
+			if(copy) g_storePending++;
 			g_prepTodo++;
 			g->prepared = true;
 			g_prepDone++;
 			g->art = ART_CACHED;
 			g->artChanged = true;
+			g_artDone++;
 			LightLock_Unlock(&g_picLock);
 			LightEvent_Signal(&g_picEvent);
-			g_artDone++;
-			boxartStore(g->base, image);
-			LightLock_Lock(&g_picLock);
-			free(g->fresh);
-			g->fresh = NULL;
-			LightLock_Unlock(&g_picLock);
 		}
-		else if(r == 0) { g->art = ART_MISSING; g_artDone++; failures = 0; }
-		else if(++failures >= 2 || g_artQuit) { g_artOffline = true; break; } // twice in a row: offline
-		else svcSleepThread(2000000000LL);
+		else if(r == 0) { g->art = ART_MISSING; LightLock_Lock(&g_picLock); g_artDone++; LightLock_Unlock(&g_picLock); }
+		else
+		{
+			g->art = ART_UNKNOWN;
+			if(!g_artQuit) g_artFailed = true; // twice: offline (all workers stop, tried again later)
+		}
 	}
 	free(image);
-	g_artRunning = false;
+	if(__atomic_sub_fetch(&g_artWorkers, 1, __ATOMIC_SEQ_CST) == 0)
+	{
+		if(g_artFailed) g_artOffline = true;
+		g_artRunning = false;
+	}
+}
+
+// downloaded pictures onto the SD (chore thread); true: one written
+static bool storeOne(void)
+{
+	for(int i = 0; i < g_count; i++)
+	{
+		Game *g = &g_games[i];
+		if(!g->toStore) continue;
+		boxartStore(g->base, g->fresh); // (fresh is only freed here)
+		LightLock_Lock(&g_picLock);
+		g->toStore = false;
+		free(g->fresh);
+		g->fresh = NULL;
+		g_storePending--;
+		LightLock_Unlock(&g_picLock);
+		return true;
+	}
+	return false;
 }
 
 // which games have box art in the cache - before the picture thread starts (it would else take
@@ -485,7 +524,6 @@ static void readArtStates(void)
 
 // background chores with SD writes (never the menu): settings of a first start, play time for
 // the dashboard (after the box art downloads, which come first), the debug log about once a second
-static Thread g_choreThread = NULL;
 static volatile bool g_choreQuit = false, g_playTimeDone = false, g_saveSettingsNow = false;
 static void saveSettings(void);
 
@@ -496,7 +534,8 @@ static void choreThread(void *arg)
 	while(!g_choreQuit)
 	{
 		if(g_saveSettingsNow) { g_saveSettingsNow = false; saveSettings(); }
-		if(!played && !g_artRunning)
+		if(storeOne()) continue; // all pictures first, at once one after the other
+		if(!played && !g_artRunning && !g_storePending)
 		{
 			const double t0 = dlogMs();
 			syncPlayTime();
@@ -508,14 +547,17 @@ static void choreThread(void *arg)
 		for(int i = 0; i < 10 && !g_choreQuit; i++) svcSleepThread(100000000LL);
 	}
 	if(g_saveSettingsNow) saveSettings();
+	while(storeOne()) {} // (the download threads have ended: nothing new comes)
 	g_playTimeDone = true;
 }
 
 static void startArtThread(void)
 {
-	if(g_artThread) return;
+	for(int i = 0; i < ART_WORKERS; i++)
+		if(g_artThreads[i]) return;
 	g_artQuit = false;
 	g_artOffline = false;
+	g_artFailed = false;
 	boxartResetAbort();
 	int todo = 0;
 	for(int i = 0; i < g_count; i++)
@@ -539,22 +581,47 @@ static void startArtThread(void)
 	// the second, else this one
 	bool n3ds = false;
 	APT_CheckNew3DS(&n3ds);
-	if(n3ds) g_artThread = threadCreate(artThread, NULL, 64 * 1024, prio, 2, false);
-	if(!g_artThread) g_artThread = threadCreate(artThread, NULL, 64 * 1024, prio, 1, false);
-	if(!g_artThread) g_artThread = threadCreate(artThread, NULL, 64 * 1024, prio + 2, -2, false);
-	dlog("box art thread: %s", g_artThread ? "started" : "failed");
-	if(!g_artThread) g_artRunning = false;
+	int started = 0;
+	g_artWorkers = ART_WORKERS; // (each one counts itself out when it ends)
+	for(int i = 0; i < ART_WORKERS; i++)
+	{
+		Thread t = NULL;
+		if(n3ds) t = threadCreate(artThread, NULL, 64 * 1024, prio, 2, false);
+		if(!t) t = threadCreate(artThread, NULL, 64 * 1024, prio, 1, false);
+		if(!t) t = threadCreate(artThread, NULL, 64 * 1024, prio + 2, -2, false);
+		g_artThreads[i] = t;
+		if(t) started++;
+		else if(__atomic_sub_fetch(&g_artWorkers, 1, __ATOMIC_SEQ_CST) == 0) g_artRunning = false;
+	}
+	dlog("box art threads: %d started", started);
 }
 
 static void stopArtThread(void)
 {
-	if(!g_artThread) return;
 	g_artQuit = true;
 	boxartAbort();
 	// (threadJoin gives a timeout as a success code: != 0 is "still running")
-	if(threadJoin(g_artThread, 5000000000ULL) != 0) return; // still in a download: left running
-	threadFree(g_artThread);
-	g_artThread = NULL;
+	for(int i = 0; i < ART_WORKERS; i++)
+	{
+		if(!g_artThreads[i]) continue;
+		if(threadJoin(g_artThreads[i], 5000000000ULL) != 0) continue; // still in a download: left running
+		threadFree(g_artThreads[i]);
+		g_artThreads[i] = NULL;
+	}
+}
+
+// the download threads have ended (all of them): freed, so they can be started again
+static bool artThreadsGone(void)
+{
+	if(g_artRunning) return false;
+	for(int i = 0; i < ART_WORKERS; i++)
+		if(g_artThreads[i])
+		{
+			threadJoin(g_artThreads[i], U64_MAX); // (it has ended)
+			threadFree(g_artThreads[i]);
+			g_artThreads[i] = NULL;
+		}
+	return true;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1025,7 +1092,8 @@ static bool makeIcon(int idx, Overlay *ov, char *status, size_t statusSize, char
 	frame(idx, ov);
 	frame(idx, ov);
 	// the download thread is at it: it brings this game's box art (no second download)
-	for(int t = 0; t < 60 * 60 && g_artRunning && g->art == ART_UNKNOWN && aptMainLoop(); t++) frame(idx, ov);
+	for(int t = 0; t < 60 * 60 && g_artRunning && (g->art == ART_UNKNOWN || g->art == ART_LOADING) && aptMainLoop(); t++)
+		frame(idx, ov);
 	const bool had = g->art == ART_CACHED;
 	u8 icon[48 * 48 * 4];
 	u8 *banner = malloc(256 * 128 * 4);
@@ -1425,13 +1493,7 @@ int main(void)
 		if(++artCheck >= (g_artOffline ? 1800 : 180) || g_artRestart) // offline: every ~30 s
 		{
 			artCheck = 0;
-			if(!g_artRunning && g_artThread)
-			{
-				threadJoin(g_artThread, U64_MAX); // (it has ended)
-				threadFree(g_artThread);
-				g_artThread = NULL;
-			}
-			if(!g_artThread)
+			if(artThreadsGone())
 			{
 				bool unknown = false;
 				for(int i = 0; i < g_count && !unknown; i++) unknown = g_games[i].art == ART_UNKNOWN;
@@ -1449,7 +1511,9 @@ int main(void)
 	dlog("--- exit");
 	stopThreads(sel, NULL);
 	dlogFlush();
-	if(!g_artThread) boxartShutdown(); // (a download still running keeps it)
+	bool artLeft = false;
+	for(int i = 0; i < ART_WORKERS; i++) artLeft |= g_artThreads[i] != NULL;
+	if(!artLeft) boxartShutdown(); // (a download still running keeps it)
 	for(int i = 0; i < g_count; i++) uiPicFree(&g_games[i].icon);
 	uiPicFree(&g_banner);
 	uiPicFree(&g_defBanner);
