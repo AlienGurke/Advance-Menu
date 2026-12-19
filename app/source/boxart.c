@@ -478,3 +478,39 @@ void boxartMakeBanner(u8 *banner, const u8 *art, int w, int h)
 			if(k < span) blend(banner, 256, x, y, 255, 255, 255, (u8)(26 * (span - k) / span));
 		}
 }
+
+// ---------------------------------------------------------------------------------------------
+// speed test: the steps of making a game's pictures, in ms (read, decode, make, write)
+
+static double msSince(u64 t) { return (double)(svcGetSystemTick() - t) / 268111.856; }
+
+bool boxartBench(const char *romName, double *ms)
+{
+	char file[300];
+	cachePath(file, sizeof(file), romName);
+	for(int i = 0; i < 4; i++) ms[i] = -1;
+	u64 t = svcGetSystemTick();
+	Buf b = {0};
+	if(!readFile(file, &b)) { free(b.data); return false; }
+	ms[0] = msSince(t);
+	t = svcGetSystemTick();
+	int w, h, n;
+	u8 *art = stbi_load_from_memory(b.data, (int)b.len, &w, &h, &n, 4);
+	free(b.data);
+	ms[1] = msSince(t);
+	if(!art) return false;
+	u8 *icon = malloc(48 * 48 * 4), *banner = malloc(256 * 128 * 4);
+	if(!icon || !banner) { free(icon); free(banner); stbi_image_free(art); return false; }
+	t = svcGetSystemTick();
+	boxartMakeIcon(icon, art, w, h);
+	boxartMakeBanner(banner, art, w, h);
+	ms[2] = msSince(t);
+	stbi_image_free(art);
+	t = svcGetSystemTick();
+	writeExact("sdmc:/3ds/advance_menu/bench.rgba", banner, 256 * 128 * 4, NULL);
+	remove("sdmc:/3ds/advance_menu/bench.rgba");
+	ms[3] = msSince(t);
+	free(icon);
+	free(banner);
+	return true;
+}

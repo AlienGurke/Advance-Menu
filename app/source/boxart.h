@@ -30,3 +30,5 @@ bool boxartPrepare(const char *romName);
 // the 48x48 icon from the box art in the cache (kept small on the SD for the next time);
 // false: no box art yet - the plain cartridge icon
 bool boxartIcon(const char *romName, u8 *icon);
+// speed test of one game's pictures: ms[4] = read, decode, make, write (-1: not done)
+bool boxartBench(const char *romName, double *ms);

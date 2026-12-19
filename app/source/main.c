@@ -1065,11 +1065,72 @@ static void saveSettings(void)
 	else remove(SETTINGS_PATH ".part");
 }
 
+// speed test: one game's pictures made on each core (to find what is slow)
+typedef struct { const char *rom; double ms[4]; bool ok; } BenchJob;
+
+static void benchThread(void *arg)
+{
+	BenchJob *j = arg;
+	j->ok = boxartBench(j->rom, j->ms);
+}
+
+static void speedTest(int sel)
+{
+	Overlay ov = { 0 };
+	ov.title = L("Test: Bilder", "Test: pictures");
+	ov.colour = C_YELLOW;
+	int game = -1;
+	for(int d = 0; d < g_count && game < 0; d++)
+	{
+		if(sel + d < g_count && g_games[sel + d].art == ART_CACHED) game = sel + d;
+		else if(sel - d >= 0 && g_games[sel - d].art == ART_CACHED) game = sel - d;
+	}
+	if(game < 0)
+	{
+		snprintf(ov.text, sizeof(ov.text), "%s", L("Kein Spiel mit Boxart.", "No game with box art."));
+		ov.hint = L("\xEE\x80\x80 Weiter", "\xEE\x80\x80 OK");
+		dialog(sel, &ov);
+		return;
+	}
+	snprintf(ov.text, sizeof(ov.text), "%s", L("L\xC3\xA4uft\xE2\x80\xA6", "Running\xE2\x80\xA6"));
+	frame(sel, &ov);
+	frame(sel, &ov);
+	bool n3ds = false;
+	APT_CheckNew3DS(&n3ds);
+	s32 prio = 0x30;
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	char lines[3][80];
+	for(int core = 0; core < 3; core++)
+	{
+		BenchJob j = { g_games[game].base, { -1, -1, -1, -1 }, false };
+		bool ran = false;
+		if(core == 0) { benchThread(&j); ran = true; }
+		else if(core == 1 || n3ds)
+		{
+			Thread t = threadCreate(benchThread, &j, 64 * 1024, prio - 1, core, false);
+			if(t) { threadJoin(t, U64_MAX); threadFree(t); ran = true; }
+		}
+		if(!ran) snprintf(lines[core], sizeof(lines[core]), L("Kern %d: nicht verf\xC3\xBCgbar", "Core %d: not available"), core);
+		else snprintf(lines[core], sizeof(lines[core]), "%s %d: %.0f / %.0f / %.0f / %.0f ms", L("Kern", "Core"), core, j.ms[0], j.ms[1], j.ms[2], j.ms[3]);
+	}
+	snprintf(ov.text, sizeof(ov.text), "%s\n%s\n%s\n%s\n%s", L("Lesen / Entpacken / Bild / Schreiben", "Read / decode / picture / write"),
+	         lines[0], lines[1], lines[2], g_games[game].name);
+	// also as a file (for a look on the PC)
+	FILE *f = fopen("sdmc:/3ds/advance_menu/speedtest.txt", "a");
+	if(f)
+	{
+		fprintf(f, "%s\n%s\n%s\n%s\n\n", g_games[game].name, lines[0], lines[1], lines[2]);
+		fclose(f);
+	}
+	ov.hint = L("\xEE\x80\x80 Weiter", "\xEE\x80\x80 OK");
+	dialog(sel, &ov);
+}
+
 static void settingsMenu(int sel)
 {
 	int item = 0;
 	bool changed = false;
-	enum { S_LANGUAGE, S_CIRCLEPAD, S_ICONS, S_COUNT };
+	enum { S_LANGUAGE, S_CIRCLEPAD, S_ICONS, S_TEST, S_COUNT };
 	while(aptMainLoop())
 	{
 		hidScanInput();
@@ -1083,7 +1144,7 @@ static void settingsMenu(int sel)
 			touchPosition tp;
 			hidTouchRead(&tp);
 			for(int i = 0; i < S_COUNT; i++)
-				if(tp.py >= 72 + i * 30 && tp.py < 100 + i * 30 && tp.px >= 22 && tp.px < SCREEN_BOT_W - 22)
+				if(tp.py >= 56 + i * 26 && tp.py < 80 + i * 26 && tp.px >= 22 && tp.px < SCREEN_BOT_W - 22)
 				{
 					if(item == i) down |= KEY_A; // a second tap changes it
 					item = i;
@@ -1093,6 +1154,7 @@ static void settingsMenu(int sel)
 		{
 			if(item == S_LANGUAGE) { g_en = !g_en; changed = true; }
 			else if(item == S_CIRCLEPAD) { g_circlePad = !g_circlePad; changed = true; }
+			else if(item == S_TEST && (down & KEY_A)) speedTest(sel);
 			else if(item == S_ICONS && (down & KEY_A))
 			{
 				if(changed) { saveSettings(); changed = false; }
@@ -1107,12 +1169,13 @@ static void settingsMenu(int sel)
 		uiRound(14, 14, SCREEN_BOT_W - 28, 190, 10, C_PANEL);
 		uiText(L("Einstellungen", "Settings"), SCREEN_BOT_W / 2, 24, 0.6f, C_YELLOW, UI_CENTRE, 0);
 		const char *names[S_COUNT] = { L("Sprache", "Language"), L("Schiebepad im Spiel", "Circle Pad in games"),
-		                               L("Alle HOME-Symbole aktualisieren", "Update all HOME Menu icons") };
-		const char *values[S_COUNT] = { g_en ? "English" : "Deutsch", g_circlePad ? L("An", "On") : L("Aus", "Off"), "" };
+		                               L("Alle HOME-Symbole aktualisieren", "Update all HOME Menu icons"),
+		                               L("Test: Bilder-Geschwindigkeit", "Test: picture speed") };
+		const char *values[S_COUNT] = { g_en ? "English" : "Deutsch", g_circlePad ? L("An", "On") : L("Aus", "Off"), "", "" };
 		for(int i = 0; i < S_COUNT; i++)
 		{
-			const float y = 72 + i * 30;
-			if(i == item) uiRound(22, y - 2, SCREEN_BOT_W - 44, 28, 6, C2D_Color32(0x45, 0x48, 0x72, 0xFF));
+			const float y = 58 + i * 26;
+			if(i == item) uiRound(22, y - 2, SCREEN_BOT_W - 44, 24, 6, C2D_Color32(0x45, 0x48, 0x72, 0xFF));
 			uiText(names[i], 32, y + 3, 0.5f, C_TEXT, UI_LEFT, *values[i] ? 170 : SCREEN_BOT_W - 64);
 			if(*values[i]) uiText(values[i], SCREEN_BOT_W - 32, y + 3, 0.5f, i == item ? C_YELLOW : C_DIM, UI_RIGHT, 0);
 		}
@@ -1120,13 +1183,14 @@ static void settingsMenu(int sel)
 		                 : item == S_CIRCLEPAD ? (g_circlePad ? L("Bewegt wie das Steuerkreuz. Das Steuerkreuz\nkann dann bis zu 1 Bild sp\xC3\xA4ter reagieren.",
 		                                                          "Moves like the D-pad. The D-pad may then\nreact up to 1 frame later.")
 		                                                      : L("Nur das Steuerkreuz - ohne Verz\xC3\xB6gerung.", "Only the D-pad - no delay."))
-		                 : L("Mit aktuellem Bild und Ton neu erstellen.", "Made again with the current picture and sound.");
+		                 : item == S_ICONS ? L("Mit aktuellem Bild und Ton neu erstellen.", "Made again with the current picture and sound.")
+		                 : L("Misst, wie lange ein Bild auf jedem Kern dauert\n(auch in /3ds/advance_menu/speedtest.txt).", "Measures how long a picture takes on each core\n(also in /3ds/advance_menu/speedtest.txt).");
 		char buf[160];
 		snprintf(buf, sizeof(buf), "%s", info);
 		char *nl = strchr(buf, '\n');
 		if(nl) *nl = 0;
-		uiText(buf, SCREEN_BOT_W / 2, 166, 0.4f, C_DIM, UI_CENTRE, SCREEN_BOT_W - 40);
-		if(nl) uiText(nl + 1, SCREEN_BOT_W / 2, 182, 0.4f, C_DIM, UI_CENTRE, SCREEN_BOT_W - 40);
+		uiText(buf, SCREEN_BOT_W / 2, 168, 0.4f, C_DIM, UI_CENTRE, SCREEN_BOT_W - 40);
+		if(nl) uiText(nl + 1, SCREEN_BOT_W / 2, 184, 0.4f, C_DIM, UI_CENTRE, SCREEN_BOT_W - 40);
 		uiRect(0, 212, SCREEN_BOT_W, 28, C_BAR);
 		uiText(L("\xEE\x80\x80 \xC3\x84ndern    \xEE\x80\x81 Zur\xC3\xBC" "ck", "\xEE\x80\x80 Change    \xEE\x80\x81 Back"), SCREEN_BOT_W / 2, 218, 0.45f, C_DIM, UI_CENTRE, 0);
 		uiFrameEnd();
