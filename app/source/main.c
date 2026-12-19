@@ -1,4 +1,4 @@
-// Advance Menu - the HOME menu app: lists the GBA games in sdmc:/roms/gba and starts one on the
+// Advance Menu - the HOME menu app: shows the GBA games in sdmc:/roms/gba and starts one on the
 // real GBA hardware (writes its path for the Advance Menu FIRM, then restarts the 3DS while X is
 // held, so Luma3DS boots luma/payloads/x_advance_menu.firm).
 //
@@ -7,6 +7,7 @@
 #define _GNU_SOURCE // strcasestr
 #include <3ds.h>
 #include <dirent.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,68 +16,89 @@
 
 #include "boxart.h"
 #include "forwarder.h"
+#include "ui.h"
 
 #define ROM_DIR       "sdmc:/roms/gba"
 #define OAF_DIR       "sdmc:/3ds/open_agb_firm"
 #define AUTOBOOT_PATH OAF_DIR "/autoboot.txt"
+#define PLAYLOG_PATH  OAF_DIR "/playlog.txt"
 #define PAYLOAD_DIR   "sdmc:/luma/payloads"
 
 #define MAX_GAMES 512
-#define LIST_ROWS 26 // bottom screen: 30 rows, minus header and footer
+#define ROW_STEP  58.0f // icon row: distance between icons
+#define ICON_KEEP 7     // icons kept as pictures left and right of the selection
+
+// colours
+#define C_BG_TOP    C2D_Color32(0x24, 0x27, 0x3D, 0xFF)
+#define C_BG_BOT    C2D_Color32(0x11, 0x12, 0x1D, 0xFF)
+#define C_TEXT      C2D_Color32(0xF2, 0xF3, 0xF8, 0xFF)
+#define C_DIM       C2D_Color32(0x9A, 0x9E, 0xB8, 0xFF)
+#define C_ACCENT    C2D_Color32(0x8C, 0x7C, 0xF0, 0xFF)
+#define C_GREEN     C2D_Color32(0x6F, 0xD0, 0x8C, 0xFF)
+#define C_RED       C2D_Color32(0xF0, 0x6E, 0x6E, 0xFF)
+#define C_YELLOW    C2D_Color32(0xF2, 0xC9, 0x4C, 0xFF)
+#define C_BAR       C2D_Color32(0x0B, 0x0C, 0x14, 0xFF)
+#define C_PANEL     C2D_Color32(0x2B, 0x2E, 0x48, 0xFF)
+#define C_FRAME     C2D_Color32(0xFF, 0xFF, 0xFF, 0xE0)
+#define C_SHADE     C2D_Color32(0x00, 0x00, 0x00, 0xA0)
+
+enum { ART_UNKNOWN = 0, ART_CACHED = 1, ART_MISSING = 2 };
 
 typedef struct
 {
 	char file[256];  // file name in ROM_DIR
-	char shown[64];  // file name without extension, code page 437
-	char title[13];  // from the ROM header (0xA0)
-	char code[5];    // game code (0xAC), e.g. BPED
+	char base[256];  // file name without .gba (the No-Intro name: box art)
+	char name[128];  // shown: without the (Region) parts
+	char code[5];    // game code (ROM header 0xAC), e.g. BPEG
 	u64 fwd;         // title ID of its HOME menu icon (0: none)
+	u32 playSecs;    // from playlog.txt
+	u32 lastDay;     // last played: days since 1970-01-01 + 1 (0: never)
+	volatile u8 art;          // ART_*
+	volatile bool artChanged; // new box art: icon and banner again
+	UiPic icon;
+	bool iconTried;
 } Game;
 
 static Game g_games[MAX_GAMES];
 static int g_count = 0;
 
-static PrintConsole g_top, g_bot;
+static UiPic g_defIcon, g_banner, g_defBanner;
+static int g_bannerFor = -1;
 
-// UTF-8 to code page 437 (the console font): umlauts and a few accents, the rest as '?'
-static void utf8ToCp437(char *out, size_t outSize, const char *in)
+// box art downloads in the background
+static Thread g_artThread = NULL;
+static volatile bool g_artQuit = false, g_artRunning = false, g_artOffline = false;
+static volatile int g_artDone = 0, g_artTodo = 0;
+
+typedef struct
+{
+	const char *title;
+	char text[384]; // lines separated by \n
+	const char *hint;
+	u32 colour;     // of the title
+} Overlay;
+
+// ---------------------------------------------------------------------------------------------
+// games
+
+static void homeTitle(char *out, size_t outSize, const char *base)
 {
 	size_t o = 0;
-	const unsigned char *s = (const unsigned char *)in;
-	while(*s && o + 1 < outSize)
+	int depth = 0;
+	for(const char *p = base; *p && o + 1 < outSize; p++)
 	{
-		unsigned c = *s;
-		if(c < 0x80) { out[o++] = (char)c; s++; continue; }
-		unsigned cp = 0;
-		int len = 0;
-		if((c & 0xE0) == 0xC0) { cp = c & 0x1F; len = 1; }
-		else if((c & 0xF0) == 0xE0) { cp = c & 0x0F; len = 2; }
-		else if((c & 0xF8) == 0xF0) { cp = c & 0x07; len = 3; }
-		s++;
-		for(int i = 0; i < len && (*s & 0xC0) == 0x80; i++, s++) cp = (cp << 6) | (*s & 0x3F);
-		char m = '?';
-		switch(cp)
-		{
-			case 0xE4: m = (char)0x84; break; // ä
-			case 0xF6: m = (char)0x94; break; // ö
-			case 0xFC: m = (char)0x81; break; // ü
-			case 0xC4: m = (char)0x8E; break; // Ä
-			case 0xD6: m = (char)0x99; break; // Ö
-			case 0xDC: m = (char)0x9A; break; // Ü
-			case 0xDF: m = (char)0xE1; break; // ß
-			case 0xE9: m = (char)0x82; break; // é
-			case 0xE8: m = (char)0x8A; break; // è
-			case 0xE1: m = (char)0xA0; break; // á
-			case 0xF3: m = (char)0xA2; break; // ó
-		}
-		out[o++] = m;
+		if(*p == '(' || *p == '[') { depth++; continue; }
+		if(*p == ')' || *p == ']') { if(depth) depth--; continue; }
+		if(!depth) out[o++] = *p;
 	}
+	while(o && out[o - 1] == ' ') o--;
 	out[o] = 0;
+	if(!o) snprintf(out, outSize, "%s", base);
 }
 
 static int gameCmp(const void *a, const void *b)
 {
-	return strcasecmp(((const Game *)a)->shown, ((const Game *)b)->shown);
+	return strcasecmp(((const Game *)a)->name, ((const Game *)b)->name);
 }
 
 static void scanGames(void)
@@ -92,9 +114,8 @@ static void scanGames(void)
 		Game *g = &g_games[g_count];
 		memset(g, 0, sizeof(*g));
 		snprintf(g->file, sizeof(g->file), "%s", e->d_name);
-		char base[256];
-		snprintf(base, sizeof(base), "%.*s", (int)(dot - e->d_name), e->d_name);
-		utf8ToCp437(g->shown, sizeof(g->shown), base);
+		snprintf(g->base, sizeof(g->base), "%.*s", (int)(dot - e->d_name), e->d_name);
+		homeTitle(g->name, sizeof(g->name), g->base);
 
 		char path[300];
 		snprintf(path, sizeof(path), ROM_DIR "/%s", g->file);
@@ -103,10 +124,7 @@ static void scanGames(void)
 		{
 			unsigned char h[0xB0];
 			if(fread(h, 1, sizeof(h), f) == sizeof(h))
-			{
-				for(int i = 0; i < 12; i++) g->title[i] = (h[0xA0 + i] >= 0x20 && h[0xA0 + i] < 0x7F) ? (char)h[0xA0 + i] : ' ';
 				for(int i = 0; i < 4; i++) g->code[i] = (h[0xAC + i] >= 0x20 && h[0xAC + i] < 0x7F) ? (char)h[0xAC + i] : '?';
-			}
 			fclose(f);
 		}
 		fwdFind(path, &g->fwd);
@@ -115,6 +133,290 @@ static void scanGames(void)
 	closedir(d);
 	qsort(g_games, g_count, sizeof(Game), gameCmp);
 }
+
+// days since 1970-01-01 (and back)
+static s32 dayNumber(int y, int m, int d)
+{
+	y -= m <= 2;
+	const int era = (y >= 0 ? y : y - 399) / 400, yoe = y - era * 400;
+	const int doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+	const int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+	return era * 146097 + doe - 719468;
+}
+
+static void dayToDate(s32 z, int *y, int *m, int *d)
+{
+	z += 719468;
+	const s32 era = (z >= 0 ? z : z - 146096) / 146097, doe = z - era * 146097;
+	const s32 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+	const s32 doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+	const s32 mp = (5 * doy + 2) / 153;
+	*d = doy - (153 * mp + 2) / 5 + 1;
+	*m = mp < 10 ? mp + 3 : mp - 9;
+	*y = yoe + era * 400 + (*m <= 2);
+}
+
+// playlog.txt of the FIRM: "YYYY-MM-DD hh:mm:ss;YYYY-MM-DD hh:mm:ss;path" per session
+static void readPlayLog(void)
+{
+	FILE *f = fopen(PLAYLOG_PATH, "rb");
+	if(!f) return;
+	char line[400];
+	while(fgets(line, sizeof(line), f))
+	{
+		int y0, mo0, d0, h0, mi0, s0, y1, mo1, d1, h1, mi1, s1, n = 0;
+		if(sscanf(line, "%d-%d-%d %d:%d:%d;%d-%d-%d %d:%d:%d;%n", &y0, &mo0, &d0, &h0, &mi0, &s0, &y1, &mo1, &d1, &h1,
+		          &mi1, &s1, &n) != 12 || !n)
+			continue;
+		char *path = line + n;
+		path[strcspn(path, "\r\n")] = 0;
+		const char *slash = strrchr(path, '/');
+		const char *file = slash ? slash + 1 : path;
+		const s32 day0 = dayNumber(y0, mo0, d0), day1 = dayNumber(y1, mo1, d1);
+		const s64 t0 = (s64)day0 * 86400 + h0 * 3600 + mi0 * 60 + s0;
+		const s64 t1 = (s64)day1 * 86400 + h1 * 3600 + mi1 * 60 + s1;
+		for(int i = 0; i < g_count; i++)
+		{
+			Game *g = &g_games[i];
+			if(strcasecmp(g->file, file) != 0) continue;
+			if(t1 > t0 && t1 - t0 < 24 * 3600) g->playSecs += (u32)(t1 - t0); // a wrong clock: not counted
+			if((u32)(day1 + 1) > g->lastDay) g->lastDay = (u32)(day1 + 1);
+			break;
+		}
+	}
+	fclose(f);
+}
+
+static void playText(char *out, size_t size, const Game *g)
+{
+	if(!g->lastDay && !g->playSecs) { snprintf(out, size, "Noch nicht gespielt"); return; }
+	char t[48];
+	const u32 min = (g->playSecs + 30) / 60;
+	if(min < 60) snprintf(t, sizeof(t), "%lu Min.", (unsigned long)min);
+	else snprintf(t, sizeof(t), "%lu Std. %lu Min.", (unsigned long)(min / 60), (unsigned long)(min % 60));
+	int y, m, d;
+	dayToDate((s32)g->lastDay - 1, &y, &m, &d);
+	snprintf(out, size, "Gespielt: %s  \xC2\xB7  Zuletzt: %02d.%02d.%04d", t, d, m, y);
+}
+
+// ---------------------------------------------------------------------------------------------
+// box art in the background
+
+static void artThread(void *arg)
+{
+	(void)arg;
+	for(int i = 0; i < g_count && !g_artQuit; i++)
+	{
+		Game *g = &g_games[i];
+		if(g->art != ART_UNKNOWN) continue;
+		const int r = boxartFetch(g->base);
+		if(r == 1) { g->art = ART_CACHED; g->artChanged = true; }
+		else if(r == 0) g->art = ART_MISSING;
+		else { g_artOffline = true; break; }
+		g_artDone++;
+	}
+	g_artRunning = false;
+}
+
+static void startArtThread(void)
+{
+	int todo = 0;
+	for(int i = 0; i < g_count; i++)
+	{
+		g_games[i].art = boxartCached(g_games[i].base) ? ART_CACHED : ART_UNKNOWN;
+		if(g_games[i].art == ART_UNKNOWN) todo++;
+	}
+	if(!todo) return;
+	u32 wifi = 0;
+	if(R_FAILED(ACU_GetWifiStatus(&wifi)) || !wifi) { g_artOffline = true; return; }
+	g_artTodo = todo;
+	g_artRunning = true;
+	s32 prio = 0x30;
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	g_artThread = threadCreate(artThread, NULL, 64 * 1024, prio + 1, -2, false);
+	if(!g_artThread) g_artRunning = false;
+}
+
+static void stopArtThread(void)
+{
+	if(!g_artThread) return;
+	g_artQuit = true;
+	boxartAbort();
+	threadJoin(g_artThread, 5000000000ULL);
+	threadFree(g_artThread);
+	g_artThread = NULL;
+}
+
+// ---------------------------------------------------------------------------------------------
+// pictures
+
+static void loadIcon(Game *g)
+{
+	g->iconTried = true;
+	u8 icon[48 * 48 * 4];
+	if(g->art != ART_CACHED) return;
+	if(boxartIcon(g->base, icon)) uiPicLoad(&g->icon, icon, 48, 48);
+}
+
+static void updatePictures(int sel, int stableFrames)
+{
+	// icons near the selection, at most one new per frame (decoding takes a moment)
+	bool loaded = false;
+	for(int i = 0; i < g_count; i++)
+	{
+		Game *g = &g_games[i];
+		const int dist = abs(i - sel);
+		if(g->artChanged && dist <= ICON_KEEP)
+		{
+			g->artChanged = false;
+			uiPicFree(&g->icon);
+			g->iconTried = false;
+			if(i == g_bannerFor) g_bannerFor = -1;
+		}
+		if(dist > ICON_KEEP + 2) { uiPicFree(&g->icon); g->iconTried = false; continue; }
+	}
+	for(int k = 0; k <= ICON_KEEP && !loaded; k++)
+		for(int s = -1; s <= 1 && !loaded; s += 2)
+		{
+			const int i = sel + k * s;
+			if(i < 0 || i >= g_count || g_games[i].iconTried) continue;
+			loadIcon(&g_games[i]);
+			loaded = true;
+			if(k == 0) break;
+		}
+
+	// the big cartridge once the selection stays
+	if(g_count && g_bannerFor != sel && stableFrames >= 6)
+	{
+		Game *g = &g_games[sel];
+		g_bannerFor = sel;
+		uiPicFree(&g_banner);
+		int w, h;
+		u8 *art = g->art == ART_CACHED ? boxartLoadCached(g->base, &w, &h) : NULL;
+		if(art)
+		{
+			u8 *px = malloc(256 * 128 * 4);
+			if(px)
+			{
+				boxartMakeBanner(px, art, w, h);
+				uiPicLoad(&g_banner, px, 256, 128);
+				free(px);
+			}
+			boxartFree(art);
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// drawing
+
+static float g_scroll = 0;
+
+static void drawTop(int sel)
+{
+	uiBeginTop(C_BG_BOT);
+	uiGradient(0, 0, SCREEN_TOP_W, SCREEN_H, C_BG_TOP, C_BG_BOT);
+	uiText("Advance Menu", 14, 8, 0.55f, C_TEXT, UI_LEFT, 0);
+	char t[64];
+	snprintf(t, sizeof(t), "%d %s", g_count, g_count == 1 ? "Spiel" : "Spiele");
+	uiText(t, SCREEN_TOP_W - 14, 10, 0.45f, C_DIM, UI_RIGHT, 0);
+	uiRect(14, 30, SCREEN_TOP_W - 28, 1, C2D_Color32(0x8C, 0x7C, 0xF0, 0x60));
+
+	if(g_count == 0)
+	{
+		uiText("Keine Spiele gefunden.", SCREEN_TOP_W / 2, 92, 0.65f, C_TEXT, UI_CENTRE, 0);
+		uiText("Lege GBA-ROMs (.gba) in den Ordner", SCREEN_TOP_W / 2, 126, 0.5f, C_DIM, UI_CENTRE, 0);
+		uiText("/roms/gba/ auf der SD-Karte.", SCREEN_TOP_W / 2, 146, 0.5f, C_YELLOW, UI_CENTRE, 0);
+		return;
+	}
+	const Game *g = &g_games[sel];
+	const UiPic *b = (g_bannerFor == sel && g_banner.ok) ? &g_banner : &g_defBanner;
+	uiPicDraw(b, (SCREEN_TOP_W - 256) / 2, 34, 1.0f);
+	uiText(g->name, SCREEN_TOP_W / 2, 166, 0.68f, C_TEXT, UI_CENTRE, SCREEN_TOP_W - 24);
+	playText(t, sizeof(t), g);
+	uiText(t, SCREEN_TOP_W / 2, 192, 0.47f, C_DIM, UI_CENTRE, SCREEN_TOP_W - 24);
+	if(g->fwd)
+	{
+		const float w = uiTextWidth("Auf dem HOME-Bildschirm", 0.42f) + 20;
+		uiRound((SCREEN_TOP_W - w) / 2, 213, w, 18, 9, C2D_Color32(0x6F, 0xD0, 0x8C, 0x40));
+		uiText("Auf dem HOME-Bildschirm", SCREEN_TOP_W / 2, 214, 0.42f, C_GREEN, UI_CENTRE, 0);
+	}
+	if(g_artRunning)
+	{
+		snprintf(t, sizeof(t), "Boxart %d/%d", g_artDone, g_artTodo);
+		uiText(t, SCREEN_TOP_W - 10, 224, 0.38f, C_DIM, UI_RIGHT, 0);
+	}
+}
+
+static void drawOverlay(const Overlay *ov)
+{
+	uiRect(0, 0, SCREEN_BOT_W, SCREEN_H, C_SHADE);
+	uiRound(14, 34, SCREEN_BOT_W - 28, 168, 10, C_PANEL);
+	uiText(ov->title, SCREEN_BOT_W / 2, 46, 0.6f, ov->colour ? ov->colour : C_TEXT, UI_CENTRE, SCREEN_BOT_W - 48);
+	char buf[384];
+	snprintf(buf, sizeof(buf), "%s", ov->text);
+	float y = 80;
+	for(char *line = strtok(buf, "\n"); line; line = strtok(NULL, "\n"), y += 20)
+		uiText(line, SCREEN_BOT_W / 2, y, 0.48f, C_TEXT, UI_CENTRE, SCREEN_BOT_W - 44);
+	if(ov->hint) uiText(ov->hint, SCREEN_BOT_W / 2, 176, 0.46f, C_DIM, UI_CENTRE, SCREEN_BOT_W - 44);
+}
+
+static void drawBottom(int sel, const Overlay *ov)
+{
+	uiBeginBottom(C_BG_BOT);
+	uiGradient(0, 0, SCREEN_BOT_W, SCREEN_H, C_BG_TOP, C_BG_BOT);
+	if(g_count > 0)
+	{
+		const float cy = 76;
+		// neighbours first, the selection on top
+		for(int pass = 0; pass < 2; pass++)
+			for(int i = (int)g_scroll - 4; i <= (int)g_scroll + 5; i++)
+			{
+				if(i < 0 || i >= g_count || (pass == 0) == (i == sel)) continue;
+				const float off = i - g_scroll;
+				float grow = 1.0f - fabsf(off);
+				if(grow < 0) grow = 0;
+				const float size = 48 + 16 * grow;
+				const float cx = SCREEN_BOT_W / 2 + off * ROW_STEP + (off > 0 ? 8 : off < 0 ? -8 : 0) * (1 - grow);
+				if(cx < -40 || cx > SCREEN_BOT_W + 40) continue;
+				if(i == sel) uiRound(cx - size / 2 - 4, cy - size / 2 - 4, size + 8, size + 8, 6, C_FRAME);
+				const UiPic *p = g_games[i].icon.ok ? &g_games[i].icon : &g_defIcon;
+				uiPicDraw(p, cx - size / 2, cy - size / 2, size / 48.0f);
+			}
+		uiText(g_games[sel].name, SCREEN_BOT_W / 2, 124, 0.55f, C_TEXT, UI_CENTRE, SCREEN_BOT_W - 24);
+		char t[32];
+		snprintf(t, sizeof(t), "%d / %d", sel + 1, g_count);
+		uiText(t, SCREEN_BOT_W / 2, 150, 0.45f, C_DIM, UI_CENTRE, 0);
+	}
+	uiRect(0, 212, SCREEN_BOT_W, 28, C_BAR);
+	uiText(g_count ? "\xEE\x80\x80 Starten    \xEE\x80\x83 HOME-Symbol    START Beenden" : "START Beenden",
+	       SCREEN_BOT_W / 2, 218, 0.45f, C_DIM, UI_CENTRE, SCREEN_BOT_W - 12);
+	if(ov) drawOverlay(ov);
+}
+
+static void frame(int sel, const Overlay *ov)
+{
+	uiFrameBegin();
+	drawTop(sel);
+	drawBottom(sel, ov);
+	uiFrameEnd();
+}
+
+// shows the overlay until A or B; returns the key
+static u32 dialog(int sel, const Overlay *ov)
+{
+	while(aptMainLoop())
+	{
+		hidScanInput();
+		const u32 k = hidKeysDown();
+		if(k & (KEY_A | KEY_B)) return k;
+		frame(sel, ov);
+	}
+	return KEY_B;
+}
+
+// ---------------------------------------------------------------------------------------------
+// starting a game
 
 // the Advance Menu FIRM as an X payload (else Luma would boot something else with X)
 static bool findPayload(char *name, size_t nameSize)
@@ -136,10 +438,7 @@ static bool findPayload(char *name, size_t nameSize)
 	return found;
 }
 
-static void removeAutoboot(void)
-{
-	remove(AUTOBOOT_PATH);
-}
+static void removeAutoboot(void) { remove(AUTOBOOT_PATH); }
 
 static bool writeAutoboot(const Game *g)
 {
@@ -153,212 +452,155 @@ static bool writeAutoboot(const Game *g)
 	return fclose(f) == 0 && ok;
 }
 
-static void drawTop(int sel)
+static void startGame(int sel)
 {
-	consoleSelect(&g_top);
-	consoleClear();
-	printf("\x1b[1;2H\x1b[36mAdvance Menu\x1b[0m");
-	printf("\x1b[2;2H\x1b[90mGBA-Spiele auf der echten GBA-Hardware\x1b[0m");
-	if(g_count == 0)
-	{
-		printf("\x1b[6;2HKeine Spiele gefunden.");
-		printf("\x1b[8;2HLege GBA-ROMs (.gba) in den Ordner");
-		printf("\x1b[9;2H\x1b[33m/roms/gba/\x1b[0m auf der SD-Karte.");
-		return;
-	}
 	const Game *g = &g_games[sel];
-	printf("\x1b[6;2H\x1b[33m%.46s\x1b[0m", g->shown);
-	printf("\x1b[8;2HTitel im ROM:  %s", g->title);
-	printf("\x1b[9;2HSpielcode:     %s", g->code);
-	printf("\x1b[11;2H\x1b[90m/roms/gba/%.36s\x1b[0m", g->file);
-	printf("\x1b[13;2HAuf dem HOME-Bildschirm: %s", g->fwd ? "\x1b[32mja\x1b[0m" : "nein");
-	printf("\x1b[28;2H%d %s", g_count, g_count == 1 ? "Spiel" : "Spiele");
-}
-
-static void drawList(int sel, int top)
-{
-	consoleSelect(&g_bot);
-	consoleClear();
-	for(int r = 0; r < LIST_ROWS && top + r < g_count; r++)
-	{
-		const int i = top + r;
-		if(i == sel) printf("\x1b[%d;1H\x1b[47;30m %-38.38s \x1b[0m", r + 2, g_games[i].shown);
-		else         printf("\x1b[%d;1H  %-38.38s", r + 2, g_games[i].shown);
-	}
-	printf("\x1b[30;1H\x1b[90m A Starten  Y HOME-Symbol  START Beenden\x1b[0m");
-}
-
-// returns true when the console restarts (never returns then); false: back to the list
-static bool startGame(const Game *g)
-{
+	Overlay ov = { 0 };
 	char payload[256];
-	consoleSelect(&g_bot);
-	consoleClear();
 	if(!findPayload(payload, sizeof(payload)))
 	{
-		printf("\x1b[2;1H \x1b[31mAdvance Menu (FIRM) fehlt.\x1b[0m\n\n");
-		printf(" Lege x_advance_menu.firm in den Ordner\n /luma/payloads/ auf der SD-Karte.\n\n");
-		printf(" \x1b[90mB Zur\x81ck\x1b[0m");
-		while(aptMainLoop())
-		{
-			hidScanInput();
-			if(hidKeysDown() & (KEY_B | KEY_A)) return false;
-			gspWaitForVBlank();
-		}
-		return false;
+		ov.title = "Advance Menu (FIRM) fehlt";
+		ov.colour = C_RED;
+		snprintf(ov.text, sizeof(ov.text), "Lege x_advance_menu.firm in den Ordner\n/luma/payloads/ auf der SD-Karte.");
+		ov.hint = "\xEE\x80\x81 Zur\xC3\xBC" "ck";
+		dialog(sel, &ov);
+		return;
 	}
 	if(!writeAutoboot(g))
 	{
-		printf("\x1b[2;1H \x1b[31mKonnte autoboot.txt nicht schreiben.\x1b[0m\n\n \x1b[90mB Zur\x81ck\x1b[0m");
-		while(aptMainLoop())
-		{
-			hidScanInput();
-			if(hidKeysDown() & (KEY_B | KEY_A)) return false;
-			gspWaitForVBlank();
-		}
-		return false;
+		ov.title = "Fehler";
+		ov.colour = C_RED;
+		snprintf(ov.text, sizeof(ov.text), "autoboot.txt konnte nicht\ngeschrieben werden.");
+		ov.hint = "\xEE\x80\x81 Zur\xC3\xBC" "ck";
+		dialog(sel, &ov);
+		return;
 	}
-
-	printf("\x1b[3;1H \x1b[33m%.38s\x1b[0m\n\n", g->shown);
-	printf(" \x1b[36mX gedr\x81ckt halten\x1b[0m - der 3DS startet neu\n");
-	printf(" und das Spiel l\x84uft.\n\n");
-	printf(" Halte X, bis das Spiel erscheint.\n\n");
-	printf(" \x1b[90mB Abbrechen\x1b[0m");
+	ov.title = g->name;
+	ov.colour = C_YELLOW;
+	snprintf(ov.text, sizeof(ov.text), "\xEE\x80\x82 gedr\xC3\xBC" "ckt halten:\nDer 3DS startet neu und das Spiel l\xC3\xA4uft.\n\nHalte \xEE\x80\x82, bis das Spiel erscheint.");
+	ov.hint = "\xEE\x80\x81 Abbrechen";
 	while(aptMainLoop())
 	{
 		hidScanInput();
-		const u32 down = hidKeysDown();
-		if(down & KEY_B)
-		{
-			removeAutoboot();
-			return false;
-		}
+		if(hidKeysDown() & KEY_B) break;
 		if(hidKeysHeld() & KEY_X)
 		{
-			consoleClear();
-			printf("\x1b[3;1H \x1b[36mNeustart... X weiter halten.\x1b[0m");
-			gspWaitForVBlank();
+			ov.title = "Neustart\xE2\x80\xA6";
+			ov.colour = C_ACCENT;
+			snprintf(ov.text, sizeof(ov.text), "\xEE\x80\x82 weiter halten.");
+			ov.hint = NULL;
+			frame(sel, &ov);
+			frame(sel, &ov);
+			stopArtThread();
 			svcSleepThread(200000000LL); // the text is seen
 			APT_HardwareResetAsync();
 			for(;;) svcSleepThread(1000000000LL);
 		}
-		gspWaitForVBlank();
+		frame(sel, &ov);
 	}
 	removeAutoboot();
-	return false;
 }
 
-static void waitAB(void)
-{
-	while(aptMainLoop())
-	{
-		hidScanInput();
-		if(hidKeysDown() & (KEY_A | KEY_B)) return;
-		gspWaitForVBlank();
-	}
-}
+// ---------------------------------------------------------------------------------------------
+// HOME menu icon
 
-// the name on the HOME menu: the file name without the (Region) parts
-static void homeTitle(char *out, size_t outSize, const char *file)
+static void homeIcon(int sel)
 {
-	char tmp[256];
-	snprintf(tmp, sizeof(tmp), "%s", file);
-	char *dot = strrchr(tmp, '.');
-	if(dot) *dot = 0;
-	size_t o = 0;
-	int depth = 0;
-	for(const char *p = tmp; *p && o + 1 < outSize; p++)
-	{
-		if(*p == '(' || *p == '[') { depth++; continue; }
-		if(*p == ')' || *p == ']') { if(depth) depth--; continue; }
-		if(!depth) out[o++] = *p;
-	}
-	while(o && out[o - 1] == ' ') o--;
-	out[o] = 0;
-}
-
-static void homeIcon(Game *g)
-{
-	consoleSelect(&g_bot);
-	consoleClear();
+	Game *g = &g_games[sel];
+	Overlay ov = { 0 };
 	char err[128] = "";
+	ov.title = g->name;
+	ov.colour = C_YELLOW;
 	if(g->fwd)
 	{
-		printf("\x1b[2;1H \x1b[33m%.38s\x1b[0m\n\n", g->shown);
-		printf(" Symbol vom HOME-Bildschirm entfernen?\n (ROM und Spielstand bleiben.)\n\n");
-		printf(" \x1b[90mA Entfernen   B Abbrechen\x1b[0m");
-		while(aptMainLoop())
-		{
-			hidScanInput();
-			const u32 k = hidKeysDown();
-			if(k & KEY_B) return;
-			if(k & KEY_A) break;
-			gspWaitForVBlank();
-		}
-		consoleClear();
+		snprintf(ov.text, sizeof(ov.text), "Symbol vom HOME-Bildschirm entfernen?\n\nROM und Spielstand bleiben.");
+		ov.hint = "\xEE\x80\x80 Entfernen    \xEE\x80\x81 Abbrechen";
+		if(!(dialog(sel, &ov) & KEY_A)) return;
 		if(fwdRemove(g->fwd, err, sizeof(err)))
 		{
 			g->fwd = 0;
-			printf("\x1b[2;1H \x1b[32mEntfernt.\x1b[0m");
+			snprintf(ov.text, sizeof(ov.text), "Entfernt.");
 		}
-		else printf("\x1b[2;1H \x1b[31m%s\x1b[0m", err);
-		printf("\n\n \x1b[90mA weiter\x1b[0m");
-		waitAB();
+		else snprintf(ov.text, sizeof(ov.text), "%s", err);
+		ov.hint = "\xEE\x80\x80 Weiter";
+		dialog(sel, &ov);
 		return;
 	}
 
-	printf("\x1b[2;1H \x1b[33m%.38s\x1b[0m\n\n", g->shown);
-	printf(" Boxart wird geladen...\n");
-	gspWaitForVBlank();
-	char base[256];
-	snprintf(base, sizeof(base), "%s", g->file);
-	char *dot = strrchr(base, '.');
-	if(dot) *dot = 0;
+	snprintf(ov.text, sizeof(ov.text), "Boxart wird geladen\xE2\x80\xA6");
+	ov.hint = NULL;
+	frame(sel, &ov);
+	frame(sel, &ov);
 	int w = 0, h = 0;
 	bool fromNet = false;
-	u8 *art = boxartLoad(base, &w, &h, &fromNet);
-	printf(art ? " Boxart: %s\n" : " Keine Boxart gefunden - Symbol ohne Bild.\n",
-	       fromNet ? "heruntergeladen" : "vorhanden");
+	u8 *art = boxartLoad(g->base, &w, &h, &fromNet);
+	if(art && g->art != ART_CACHED) { g->art = ART_CACHED; g->artChanged = true; }
 	u8 icon[48 * 48 * 4];
-	boxartMakeIcon(icon, art, w, h);
+	if(!(art && boxartIcon(g->base, icon))) boxartMakeIcon(icon, art, w, h);
 	u8 *banner = art ? malloc(256 * 128 * 4) : NULL;
 	if(banner) boxartMakeBanner(banner, art, w, h);
 	if(art) boxartFree(art);
 
-	printf(" Symbol wird installiert...\n");
-	gspWaitForVBlank();
-	char title[64], path[300];
-	homeTitle(title, sizeof(title), g->file);
+	snprintf(ov.text, sizeof(ov.text), "%s\nSymbol wird installiert\xE2\x80\xA6",
+	         art ? "Boxart: ja" : "Keine Boxart gefunden - Symbol ohne Bild.");
+	frame(sel, &ov);
+	frame(sel, &ov);
+	char path[300];
 	snprintf(path, sizeof(path), ROM_DIR "/%s", g->file);
 	u64 tid = 0;
-	const bool installed = fwdInstall(path, title, icon, banner, &tid, err, sizeof(err));
+	const bool installed = fwdInstall(path, g->name, icon, banner, &tid, err, sizeof(err));
 	free(banner);
 	if(installed)
 	{
 		g->fwd = tid;
-		printf("\n \x1b[32mFertig.\x1b[0m Das Symbol liegt auf dem\n HOME-Bildschirm (als Geschenk, bis\n zum ersten Start).\n\n");
-		printf(" Starten: Symbol antippen, X halten.");
+		ov.title = "Fertig";
+		ov.colour = C_GREEN;
+		snprintf(ov.text, sizeof(ov.text), "Das Symbol liegt auf dem HOME-Bildschirm\n(als Geschenk, bis zum ersten Start).\n\nStarten: Symbol antippen, \xEE\x80\x82 halten.");
 	}
-	else printf("\n \x1b[31m%s\x1b[0m", err);
-	printf("\n\n \x1b[90mA weiter\x1b[0m");
-	waitAB();
+	else
+	{
+		ov.title = "Fehler";
+		ov.colour = C_RED;
+		snprintf(ov.text, sizeof(ov.text), "%s", err);
+	}
+	ov.hint = "\xEE\x80\x80 Weiter";
+	dialog(sel, &ov);
 }
+
+// ---------------------------------------------------------------------------------------------
 
 int main(void)
 {
 	gfxInitDefault();
-	consoleInit(GFX_TOP, &g_top);
-	consoleInit(GFX_BOTTOM, &g_bot);
+	if(!uiInit())
+	{
+		gfxExit();
+		return 0;
+	}
 	amInit();
+	acInit();
+	boxartInit();
+
+	// the default pictures (no box art yet)
+	u8 *px = malloc(256 * 128 * 4);
+	if(px)
+	{
+		boxartMakeIcon(px, NULL, 0, 0);
+		uiPicLoad(&g_defIcon, px, 48, 48);
+		boxartMakeBanner(px, NULL, 0, 0);
+		uiPicLoad(&g_defBanner, px, 256, 128);
+		free(px);
+	}
 
 	// a start without X (restarted into the HOME menu) left it: else the FIRM list would be
 	// skipped next time
 	removeAutoboot();
 	scanGames();
+	readPlayLog();
+	startArtThread();
 	hidSetRepeatParameters(15, 4);
 
-	int sel = 0, top = 0;
-	bool redraw = true;
+	int sel = 0, stable = 0;
 	while(aptMainLoop())
 	{
 		hidScanInput();
@@ -369,35 +611,40 @@ int main(void)
 		if(g_count > 0)
 		{
 			const int old = sel;
-			if(rep & KEY_DOWN) sel = (sel + 1) % g_count;
-			if(rep & KEY_UP) sel = (sel + g_count - 1) % g_count;
-			if(rep & KEY_RIGHT) sel = sel + LIST_ROWS < g_count ? sel + LIST_ROWS : g_count - 1;
-			if(rep & KEY_LEFT) sel = sel - LIST_ROWS > 0 ? sel - LIST_ROWS : 0;
-			if(sel != old) redraw = true;
-			if(down & KEY_A)
+			if(rep & (KEY_RIGHT | KEY_DOWN)) sel = sel + 1 < g_count ? sel + 1 : sel;
+			if(rep & (KEY_LEFT | KEY_UP)) sel = sel > 0 ? sel - 1 : 0;
+			if(rep & KEY_R) sel = sel + 5 < g_count ? sel + 5 : g_count - 1;
+			if(rep & KEY_L) sel = sel > 5 ? sel - 5 : 0;
+			if(down & KEY_TOUCH)
 			{
-				startGame(&g_games[sel]);
-				redraw = true;
+				touchPosition tp;
+				hidTouchRead(&tp);
+				if(tp.py >= 36 && tp.py <= 116)
+				{
+					const int i = (int)floorf(g_scroll + (tp.px - SCREEN_BOT_W / 2.0f) / ROW_STEP + 0.5f);
+					if(i == sel) startGame(sel);
+					else if(i >= 0 && i < g_count) sel = i;
+				}
 			}
-			if(down & KEY_Y)
-			{
-				homeIcon(&g_games[sel]);
-				redraw = true;
-			}
+			if(sel != old) stable = 0;
+			if(down & KEY_A) startGame(sel);
+			if(down & KEY_Y) homeIcon(sel);
 		}
-		if(sel < top) top = sel;
-		if(sel >= top + LIST_ROWS) top = sel - LIST_ROWS + 1;
-
-		if(redraw)
-		{
-			drawTop(sel);
-			drawList(sel, top);
-			redraw = false;
-		}
-		gspWaitForVBlank();
+		stable++;
+		g_scroll += (sel - g_scroll) * 0.35f;
+		if(fabsf(sel - g_scroll) < 0.01f) g_scroll = sel;
+		updatePictures(sel, stable);
+		frame(sel, NULL);
 	}
 
+	stopArtThread();
+	for(int i = 0; i < g_count; i++) uiPicFree(&g_games[i].icon);
+	uiPicFree(&g_banner);
+	uiPicFree(&g_defBanner);
+	uiPicFree(&g_defIcon);
+	acExit();
 	amExit();
+	uiExit();
 	gfxExit();
 	return 0;
 }

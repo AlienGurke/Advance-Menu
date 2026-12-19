@@ -6,7 +6,18 @@
 // RGBA pixels (free with boxartFree) or NULL.
 u8 *boxartLoad(const char *romName, int *w, int *h, bool *fromNet);
 void boxartFree(u8 *px);
+// only from the cache (no network)
+u8 *boxartLoadCached(const char *romName, int *w, int *h);
+bool boxartCached(const char *romName);
+// downloads it into the cache: 1 there, 0 not found, -1 no connection (or aborted)
+int boxartFetch(const char *romName);
+void boxartInit(void);
+// stops a running download (on exit)
+void boxartAbort(void);
 // the 48x48 RGBA HOME menu icon (the box art; without: a cartridge); art may be NULL
 void boxartMakeIcon(u8 *icon, const u8 *art, int w, int h);
 // the 256x128 RGBA banner: a large cartridge with the box art as its label
 void boxartMakeBanner(u8 *banner, const u8 *art, int w, int h);
+// the 48x48 icon from the box art in the cache (kept small on the SD for the next time);
+// false: no box art yet - the plain cartridge icon
+bool boxartIcon(const char *romName, u8 *icon);

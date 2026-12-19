@@ -103,7 +103,7 @@ jobs:
           name: forwarder-template
           path: tmpl
       - name: Libraries (curl, from the container)
-        run: ls /opt/devkitpro/portlibs/3ds/lib | grep -E "curl|mbed|libz" || true
+        run: ls /opt/devkitpro/portlibs/3ds/lib /opt/devkitpro/libctru/lib | grep -E "curl|mbed|libz|citro" || true
       - name: Build
         run: |
           mkdir -p app/data

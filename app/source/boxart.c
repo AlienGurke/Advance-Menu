@@ -75,19 +75,37 @@ static bool readFile(const char *path, Buf *b)
 	return b->len == (size_t)len;
 }
 
-static bool download(const char *url, Buf *b)
+static LightLock g_netLock;
+static volatile bool g_abort = false;
+static bool g_lockReady = false;
+
+void boxartInit(void)
+{
+	if(!g_lockReady) { LightLock_Init(&g_netLock); g_lockReady = true; }
+}
+
+void boxartAbort(void) { g_abort = true; }
+
+static int onProgress(void *p, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d)
+{
+	(void)p; (void)a; (void)b; (void)c; (void)d;
+	return g_abort ? 1 : 0;
+}
+
+// -1: no connection or aborted, 0: not there (HTTP 404), 1: ok
+static int downloadLocked(const char *url, Buf *b)
 {
 	static bool socReady = false;
 	static u32 *socBuf = NULL;
 	if(!socReady)
 	{
 		socBuf = memalign(0x1000, 0x100000);
-		if(!socBuf || R_FAILED(socInit(socBuf, 0x100000))) return false;
+		if(!socBuf || R_FAILED(socInit(socBuf, 0x100000))) { free(socBuf); socBuf = NULL; return -1; }
 		curl_global_init(CURL_GLOBAL_ALL);
 		socReady = true;
 	}
 	CURL *c = curl_easy_init();
-	if(!c) return false;
+	if(!c) return -1;
 	curl_easy_setopt(c, CURLOPT_URL, url);
 	curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
 	curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, onData);
@@ -95,6 +113,8 @@ static bool download(const char *url, Buf *b)
 	curl_easy_setopt(c, CURLOPT_USERAGENT, "AdvanceMenu/1.0");
 	curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
 	curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
+	curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+	curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, onProgress);
 	struct stat st;
 	if(stat("sdmc:/config/ssl/cacert.pem", &st) == 0) curl_easy_setopt(c, CURLOPT_CAINFO, "sdmc:/config/ssl/cacert.pem");
 	else curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L); // only a picture; no certificates on the SD
@@ -102,39 +122,116 @@ static bool download(const char *url, Buf *b)
 	long code = 0;
 	curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
 	curl_easy_cleanup(c);
-	return res == CURLE_OK && code == 200 && b->len > 8;
+	if(res == CURLE_OK && code == 200 && b->len > 8) return 1;
+	return res == CURLE_OK && code == 404 ? 0 : -1;
 }
 
-u8 *boxartLoad(const char *romName, int *w, int *h, bool *fromNet)
+static int download(const char *url, Buf *b)
 {
-	char name[256], file[300];
-	thumbName(name, sizeof(name), romName);
-	snprintf(file, sizeof(file), BOXART_DIR "/%s.png", name);
-	*fromNet = false;
+	if(g_abort) return -1;
+	boxartInit();
+	LightLock_Lock(&g_netLock);
+	const int r = downloadLocked(url, b);
+	LightLock_Unlock(&g_netLock);
+	return r;
+}
 
+static void cachePath(char *file, size_t size, const char *romName)
+{
+	char name[256];
+	thumbName(name, sizeof(name), romName);
+	snprintf(file, size, BOXART_DIR "/%s.png", name);
+}
+
+bool boxartCached(const char *romName)
+{
+	char file[300];
+	cachePath(file, sizeof(file), romName);
+	struct stat st;
+	return stat(file, &st) == 0;
+}
+
+int boxartFetch(const char *romName)
+{
+	char name[256], file[300], enc[768], url[1024];
+	cachePath(file, sizeof(file), romName);
+	struct stat st;
+	if(stat(file, &st) == 0) return 1;
+	thumbName(name, sizeof(name), romName);
+	urlEncode(enc, sizeof(enc), name);
+	snprintf(url, sizeof(url), BOXART_URL "%s.png", enc);
 	Buf b = {0};
-	if(!readFile(file, &b))
+	const int r = download(url, &b);
+	if(r == 1)
 	{
-		free(b.data);
-		b = (Buf){0};
-		char enc[768], url[1024];
-		urlEncode(enc, sizeof(enc), name);
-		snprintf(url, sizeof(url), BOXART_URL "%s.png", enc);
-		if(!download(url, &b)) { free(b.data); return NULL; }
-		*fromNet = true;
 		mkdir("sdmc:/3ds", 0777);
 		mkdir("sdmc:/3ds/advance_menu", 0777);
 		mkdir(BOXART_DIR, 0777);
-		FILE *f = fopen(file, "wb");
-		if(f) { fwrite(b.data, 1, b.len, f); fclose(f); }
+		// written under another name first: a half-written file is never taken for a picture
+		char tmp[310];
+		snprintf(tmp, sizeof(tmp), "%s.part", file);
+		FILE *f = fopen(tmp, "wb");
+		bool ok = f && fwrite(b.data, 1, b.len, f) == b.len;
+		if(f) ok = fclose(f) == 0 && ok;
+		if(ok) ok = rename(tmp, file) == 0;
+		if(!ok) remove(tmp);
 	}
+	free(b.data);
+	return r;
+}
+
+u8 *boxartLoadCached(const char *romName, int *w, int *h)
+{
+	char file[300];
+	cachePath(file, sizeof(file), romName);
+	Buf b = {0};
+	if(!readFile(file, &b)) { free(b.data); return NULL; }
 	int n;
 	u8 *px = stbi_load_from_memory(b.data, (int)b.len, w, h, &n, 4);
 	free(b.data);
 	return px;
 }
 
+u8 *boxartLoad(const char *romName, int *w, int *h, bool *fromNet)
+{
+	*fromNet = false;
+	u8 *px = boxartLoadCached(romName, w, h);
+	if(px) return px;
+	if(boxartFetch(romName) != 1) return NULL;
+	*fromNet = true;
+	return boxartLoadCached(romName, w, h);
+}
+
 void boxartFree(u8 *px) { stbi_image_free(px); }
+
+#define ICON_DIR "sdmc:/3ds/advance_menu/icons"
+
+bool boxartIcon(const char *romName, u8 *icon)
+{
+	char name[256], file[320];
+	thumbName(name, sizeof(name), romName);
+	snprintf(file, sizeof(file), ICON_DIR "/%s.rgba", name);
+	FILE *f = fopen(file, "rb");
+	if(f)
+	{
+		const bool ok = fread(icon, 1, 48 * 48 * 4, f) == 48 * 48 * 4;
+		fclose(f);
+		if(ok) return true;
+	}
+	int w, h;
+	u8 *art = boxartLoadCached(romName, &w, &h);
+	boxartMakeIcon(icon, art, w, h);
+	if(!art) return false;
+	boxartFree(art);
+	mkdir(ICON_DIR, 0777);
+	f = fopen(file, "wb");
+	if(f)
+	{
+		const bool ok = fwrite(icon, 1, 48 * 48 * 4, f) == 48 * 48 * 4;
+		if(fclose(f) != 0 || !ok) remove(file);
+	}
+	return true;
+}
 
 // ---------------------------------------------------------------------------------------------
 // pictures made from the box art
