@@ -455,11 +455,11 @@ static void artThread(void *arg)
 		if(pick < 0) break;
 		Game *g = &g_games[pick];
 		dlog("box art: download game %d (%.30s)", pick, g->name);
-		int r = boxartFetchMem(g->base, image);
+		int r = boxartDownloadMem(g->base, image); // (not in the cache: checked at the start)
 		if(r < 0 && !g_artQuit && !g_artFailed)
 		{
 			svcSleepThread(2000000000LL); // once more after a moment
-			r = g_artQuit ? -1 : boxartFetchMem(g->base, image);
+			r = g_artQuit ? -1 : boxartDownloadMem(g->base, image);
 		}
 		if(r == 1)
 		{
@@ -531,6 +531,8 @@ static void choreThread(void *arg)
 {
 	(void)arg;
 	bool played = false;
+	// the picture folder while the first downloads run (creating it can take seconds)
+	if(g_artRunning) boxartMakeDirs();
 	while(!g_choreQuit)
 	{
 		if(g_saveSettingsNow) { g_saveSettingsNow = false; saveSettings(); }

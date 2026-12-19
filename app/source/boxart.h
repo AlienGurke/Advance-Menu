@@ -18,6 +18,9 @@ int boxartFetch(const char *romName, u8 *icon, u8 *banner);
 #define BOXART_ICON_OFF    4
 #define BOXART_BANNER_OFF  (4 + 48 * 48 * 4)
 int boxartFetchMem(const char *romName, u8 *image);
+// only the download (no look at the SD: a long SD write elsewhere never holds it up)
+int boxartDownloadMem(const char *romName, u8 *image);
+void boxartMakeDirs(void);
 bool boxartStore(const char *romName, const u8 *image);
 // a whole file onto the SD in one go (temporary name, then renamed)
 bool boxartWriteWhole(const char *path, const void *data, u32 size);

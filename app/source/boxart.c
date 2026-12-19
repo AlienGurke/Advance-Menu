@@ -309,16 +309,21 @@ static void makeImage(u8 *buf, const u8 *art, int w, int h)
 	memcpy(buf + CACHE_BYTES - 4, CACHE_END, 4);
 }
 
-bool boxartStore(const char *romName, const u8 *image)
+void boxartMakeDirs(void)
 {
 	static bool dirs = false;
-	if(!dirs)
-	{
-		mkdir("sdmc:/3ds", 0777);
-		mkdir("sdmc:/3ds/advance_menu", 0777);
-		mkdir(CACHE_DIR, 0777);
-		dirs = true;
-	}
+	if(dirs) return;
+	const double t0 = dlogMs();
+	mkdir("sdmc:/3ds", 0777);
+	mkdir("sdmc:/3ds/advance_menu", 0777);
+	mkdir(CACHE_DIR, 0777);
+	dirs = true;
+	dlog("picture folder ready in %.0f ms", dlogMs() - t0);
+}
+
+bool boxartStore(const char *romName, const u8 *image)
+{
+	boxartMakeDirs();
 	char file[300];
 	cachePath(file, sizeof(file), romName);
 	const double t0 = dlogMs();
@@ -386,6 +391,11 @@ int boxartFetchMem(const char *romName, u8 *image)
 		memcpy(image + CACHE_BYTES - 4, CACHE_END, 4);
 		return 1;
 	}
+	return boxartDownloadMem(romName, image);
+}
+
+int boxartDownloadMem(const char *romName, u8 *image)
+{
 	char name[256], enc[768], url[1024];
 	thumbName(name, sizeof(name), romName);
 	urlEncode(enc, sizeof(enc), name);
