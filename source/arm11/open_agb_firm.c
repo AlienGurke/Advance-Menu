@@ -376,6 +376,12 @@ void oafUpdate(void)
 
 	CODEC_runHeadphoneDetection();
 	updateBacklight();
+
+	// Advance Menu: the bottom screen only shows start-up text - dark after about 3 s (saves
+	// battery; not on a 2DS, which has one panel)
+	static u32 frames = 0;
+	if(frames < 180 && ++frames == 180 && MCU_getSystemModel() != SYS_MODEL_2DS)
+		GFX_powerOffBacklight(GFX_BL_BOT);
 	waitForEvent(g_frameReadyEvent);
 	clearEvent(g_frameReadyEvent);
 }
