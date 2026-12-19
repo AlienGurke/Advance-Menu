@@ -76,7 +76,12 @@ jobs:
           mkdir -p map
           gcc -O1 -I. -I../../app/source -o harness harness.c forwarder.c ../../app/source/sha256.c ../../app/source/banner.c
           ./harness
-          python3 check.py forwarder_template.cia | head -1
+          python3 check.py forwarder_template.cia | head -2
+          python3 check.py out.cia
+          # with an own sound (44.1 kHz stereo, 5 s: becomes 22 kHz mono, 3 s or what fits)
+          python3 -c "import wave,struct,math;w=wave.open('test.wav','wb');w.setnchannels(2);w.setsampwidth(2);w.setframerate(44100);w.writeframes(b''.join(struct.pack('<hh',int(9000*math.sin(i/20)),0) for i in range(44100*5)));w.close()"
+          gcc -O1 -I. -I../../app/source -DBANNER_WAV_PATH='"test.wav"' -o harness2 harness.c forwarder.c ../../app/source/sha256.c ../../app/source/banner.c
+          ./harness2
           python3 check.py out.cia
       - uses: actions/upload-artifact@v4
         with:

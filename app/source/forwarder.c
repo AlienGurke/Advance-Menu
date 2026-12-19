@@ -241,13 +241,16 @@ bool fwdInstall(const char *romPath, const char *title, const u8 *icon48, const 
 		}
 		if(!iconDone) { snprintf(err, errSize, "Vorlage ohne Symbol."); break; }
 		// banner (top screen): the game's picture; if it does not fit, the template's stays
-		for(int i = 0; banner && i < 10; i++)
+		for(int i = 0; i < 10; i++)
 		{
 			u8 *e = exefs + i * 16;
 			if(memcmp(e, "banner", 7) != 0) continue;
 			const u32 off = rd32le(e + 8), len = rd32le(e + 12);
 			u8 *slot = exefs + 0x200 + off;
-			if(bannerRebuild(slot, len, banner)) sha256(slot, len, exefs + 0x200 - (i + 1) * 0x20);
+			u32 samples = 0, rate = 0;
+			s16 *pcm = bannerLoadSound(&samples, &rate);
+			if(bannerRebuild(slot, len, banner, pcm, samples, rate)) sha256(slot, len, exefs + 0x200 - (i + 1) * 0x20);
+			free(pcm);
 		}
 		sha256(exefs, rd32le(ncch + 0x1A8) * 0x200, ncch + 0x1C0);
 

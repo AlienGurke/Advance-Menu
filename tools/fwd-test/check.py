@@ -50,6 +50,10 @@ for i in range(10):
         g = lz11(bn[co:wo])
         print('banner: cgfx %d bytes (compressed %d of slot %d), cwav %s' % (len(g), wo - co, size, bn[wo:wo+4]))
         if len(g) != 0x1580 + 256 * 128 * 2 or bn[wo:wo+4] != b'CWAV': bad.append('banner')
+        cw = bn[wo:]; fs, = struct.unpack_from('<I', cw, 0xC); io, = struct.unpack_from('<I', cw, 0x18); do, = struct.unpack_from('<I', cw, 0x24)
+        rate, le = struct.unpack_from('<I', cw, io + 0xC)[0], struct.unpack_from('<I', cw, io + 0x14)[0]
+        print('sound: %d Hz, %d samples (%.2f s), file %d bytes, ends inside the slot: %s' % (rate, le, le / rate, fs, wo + fs <= size))
+        if do + 0x20 + le * 2 != fs or wo + fs > size or struct.unpack_from('<I', cw, do + 4)[0] != fs - do: bad.append('sound')
         if len(sys.argv) > 2: open(sys.argv[2], 'wb').write(g)
 print('title id %016X' % tid_prog)
 print('OK' if not bad else 'BAD: ' + ', '.join(bad))
