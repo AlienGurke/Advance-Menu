@@ -14,7 +14,7 @@
 bool g_debugLog = false;
 static char g_buf[LOG_BUF];
 static size_t g_len = 0;
-static LightLock g_lock;
+static LightLock g_lock, g_writing;
 static u64 g_start = 0;
 static bool g_ready = false;
 
@@ -24,6 +24,7 @@ void dlogInit(void)
 {
 	if(g_ready) return;
 	LightLock_Init(&g_lock);
+	LightLock_Init(&g_writing);
 	g_start = svcGetSystemTick();
 	g_ready = true;
 }
@@ -41,20 +42,27 @@ void dlog(const char *fmt, ...)
 	line[n++] = '\n';
 	LightLock_Lock(&g_lock);
 	if(g_len + n <= LOG_BUF) { memcpy(g_buf + g_len, line, n); g_len += n; }
+	const bool full = g_len > LOG_BUF / 2;
 	LightLock_Unlock(&g_lock);
+	// written by the background threads (the menu never waits for the SD); see dlogFlush
+	if(full && svcGetProcessorID() != 0) dlogFlush();
 }
 
 void dlogFlush(void)
 {
 	if(!g_ready || !g_len) return;
 	static char out[LOG_BUF];
+	LightLock_Lock(&g_writing);
 	LightLock_Lock(&g_lock);
 	const size_t n = g_len;
 	memcpy(out, g_buf, n);
 	g_len = 0;
 	LightLock_Unlock(&g_lock);
 	FILE *f = fopen(LOG_PATH, "ab");
-	if(!f) return;
-	fwrite(out, 1, n, f);
-	fclose(f);
+	if(f)
+	{
+		fwrite(out, 1, n, f);
+		fclose(f);
+	}
+	LightLock_Unlock(&g_writing);
 }

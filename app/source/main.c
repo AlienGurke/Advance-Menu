@@ -491,7 +491,14 @@ static void startArtThread(void)
 	g_artRunning = true;
 	s32 prio = 0x30;
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-	g_artThread = threadCreate(artThread, NULL, 64 * 1024, prio + 2, -2, false);
+	// on another core (downloads and SD writes never hold up the menu): the third (New 3DS), else
+	// the second, else this one
+	bool n3ds = false;
+	APT_CheckNew3DS(&n3ds);
+	if(n3ds) g_artThread = threadCreate(artThread, NULL, 64 * 1024, prio, 2, false);
+	if(!g_artThread) g_artThread = threadCreate(artThread, NULL, 64 * 1024, prio, 1, false);
+	if(!g_artThread) g_artThread = threadCreate(artThread, NULL, 64 * 1024, prio + 2, -2, false);
+	dlog("box art thread: %s", g_artThread ? "started" : "failed");
 	if(!g_artThread) g_artRunning = false;
 }
 
@@ -1305,8 +1312,6 @@ int main(void)
 		}
 		g_scroll += (sel - g_scroll) * 0.35f;
 		if(fabsf(sel - g_scroll) < 0.01f) g_scroll = sel;
-		static int frames = 0;
-		if(++frames % 60 == 0) dlogFlush();
 		static double lastFrame = 0;
 		const double now = dlogMs();
 		if(lastFrame && now - lastFrame > 50) dlog("slow frame: %.0f ms", now - lastFrame);

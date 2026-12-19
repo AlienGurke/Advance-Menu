@@ -26,7 +26,7 @@
 typedef struct
 {
 	u8 *data;
-	size_t len;
+	size_t len, cap;
 } Buf;
 
 static size_t onData(void *p, size_t size, size_t n, void *user)
@@ -34,10 +34,17 @@ static size_t onData(void *p, size_t size, size_t n, void *user)
 	Buf *b = user;
 	const size_t add = size * n;
 	if(b->len + add > MAX_PNG) return 0;
-	u8 *d = realloc(b->data, b->len + add);
-	if(!d) return 0;
-	memcpy(d + b->len, p, add);
-	b->data = d;
+	if(b->len + add > b->cap)
+	{
+		// grows in large steps (not once per piece of the download)
+		size_t cap = b->cap ? b->cap * 2 : 256 * 1024;
+		while(cap < b->len + add) cap *= 2;
+		u8 *d = realloc(b->data, cap);
+		if(!d) return 0;
+		b->data = d;
+		b->cap = cap;
+	}
+	memcpy(b->data + b->len, p, add);
 	b->len += add;
 	return add;
 }
@@ -77,6 +84,8 @@ static bool readFile(const char *path, Buf *b)
 }
 
 static LightLock g_netLock;
+static void *g_curl = NULL; // one connection for all downloads: the TLS handshake and the
+                            // certificates only once (on the 3DS that takes seconds)
 static bool socReady = false;
 static u32 *socBuf = NULL;
 
@@ -84,6 +93,8 @@ void boxartShutdown(void)
 {
 	// an open soc:U session left behind can hang the HOME menu / Homebrew Launcher on exit
 	if(!socReady) return;
+	if(g_curl) curl_easy_cleanup(g_curl);
+	g_curl = NULL;
 	curl_global_cleanup();
 	socExit();
 	free(socBuf);
@@ -118,25 +129,32 @@ static int downloadLocked(const char *url, Buf *b)
 		curl_global_init(CURL_GLOBAL_ALL);
 		socReady = true;
 	}
-	CURL *c = curl_easy_init();
-	if(!c) return -1;
+	if(!g_curl)
+	{
+		CURL *n = curl_easy_init();
+		if(!n) return -1;
+		curl_easy_setopt(n, CURLOPT_FOLLOWLOCATION, 1L);
+		curl_easy_setopt(n, CURLOPT_WRITEFUNCTION, onData);
+		curl_easy_setopt(n, CURLOPT_USERAGENT, "AdvanceMenu/1.0");
+		curl_easy_setopt(n, CURLOPT_CONNECTTIMEOUT, 10L);
+		curl_easy_setopt(n, CURLOPT_TIMEOUT, 30L);
+		curl_easy_setopt(n, CURLOPT_NOPROGRESS, 0L);
+		curl_easy_setopt(n, CURLOPT_XFERINFOFUNCTION, onProgress);
+		curl_easy_setopt(n, CURLOPT_BUFFERSIZE, 64L * 1024);
+		curl_easy_setopt(n, CURLOPT_TCP_KEEPALIVE, 1L);
+		struct stat st;
+		if(stat("sdmc:/config/ssl/cacert.pem", &st) == 0) curl_easy_setopt(n, CURLOPT_CAINFO, "sdmc:/config/ssl/cacert.pem");
+		else curl_easy_setopt(n, CURLOPT_SSL_VERIFYPEER, 0L); // only a picture; no certificates on the SD
+		g_curl = n;
+	}
+	CURL *c = g_curl;
 	curl_easy_setopt(c, CURLOPT_URL, url);
-	curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-	curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, onData);
 	curl_easy_setopt(c, CURLOPT_WRITEDATA, b);
-	curl_easy_setopt(c, CURLOPT_USERAGENT, "AdvanceMenu/1.0");
-	curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
-	curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
-	curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-	curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, onProgress);
-	struct stat st;
-	if(stat("sdmc:/config/ssl/cacert.pem", &st) == 0) curl_easy_setopt(c, CURLOPT_CAINFO, "sdmc:/config/ssl/cacert.pem");
-	else curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L); // only a picture; no certificates on the SD
 	const double t0 = dlogMs();
 	const CURLcode res = curl_easy_perform(c);
 	long code = 0;
 	curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-	curl_easy_cleanup(c);
+	if(res != CURLE_OK) { curl_easy_cleanup(c); g_curl = NULL; } // a broken connection: new next time
 	dlog("download: curl %d, HTTP %ld, %u bytes, %.0f ms", (int)res, code, (unsigned)b->len, dlogMs() - t0);
 	if(res == CURLE_OK && code == 200 && b->len > 8) return 1;
 	return res == CURLE_OK && code == 404 ? 0 : -1;
