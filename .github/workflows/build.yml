@@ -34,14 +34,62 @@ jobs:
           name: Advance-Menu
           path: out
 
-  app:
-    name: app (3dsx)
+  forwarder:
+    name: forwarder (elf)
     runs-on: ubuntu-latest
     container: devkitpro/devkitarm
     steps:
       - uses: actions/checkout@v4
       - name: Build
-        run: make -C app
+        run: make -C forwarder
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forwarder-elf
+          path: forwarder/Forwarder.elf
+
+  # makerom needs a newer glibc than the devkitPro container has
+  forwarder-cia:
+    name: forwarder (template cia)
+    needs: forwarder
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: forwarder-elf
+          path: forwarder
+      - name: Cache makerom/bannertool
+        uses: actions/cache@v4
+        with:
+          path: forwarder/cia/.tools
+          key: cia-tools-v1
+      - name: Build template
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh forwarder/cia/build-cia.sh forwarder/Forwarder.elf forwarder_template.cia
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forwarder-template
+          path: forwarder_template.cia
+
+  app:
+    name: app (3dsx)
+    needs: forwarder-cia
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: forwarder-template
+          path: tmpl
+      - name: Libraries (curl)
+        run: dkp-pacman -Sy --needed --noconfirm 3ds-curl 3ds-mbedtls 3ds-zlib
+      - name: Build
+        run: |
+          mkdir -p app/data
+          cp tmpl/forwarder_template.cia app/data/forwarder_template.bin
+          make -C app
       - uses: actions/upload-artifact@v4
         with:
           name: app-build

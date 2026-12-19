@@ -13,6 +13,9 @@
 #include <strings.h>
 #include <sys/stat.h>
 
+#include "boxart.h"
+#include "forwarder.h"
+
 #define ROM_DIR       "sdmc:/roms/gba"
 #define OAF_DIR       "sdmc:/3ds/open_agb_firm"
 #define AUTOBOOT_PATH OAF_DIR "/autoboot.txt"
@@ -27,6 +30,7 @@ typedef struct
 	char shown[64];  // file name without extension, code page 437
 	char title[13];  // from the ROM header (0xA0)
 	char code[5];    // game code (0xAC), e.g. BPED
+	u64 fwd;         // title ID of its HOME menu icon (0: none)
 } Game;
 
 static Game g_games[MAX_GAMES];
@@ -105,6 +109,7 @@ static void scanGames(void)
 			}
 			fclose(f);
 		}
+		fwdFind(path, &g->fwd);
 		g_count++;
 	}
 	closedir(d);
@@ -166,6 +171,7 @@ static void drawTop(int sel)
 	printf("\x1b[8;2HTitel im ROM:  %s", g->title);
 	printf("\x1b[9;2HSpielcode:     %s", g->code);
 	printf("\x1b[11;2H\x1b[90m/roms/gba/%.36s\x1b[0m", g->file);
+	printf("\x1b[13;2HAuf dem HOME-Bildschirm: %s", g->fwd ? "\x1b[32mja\x1b[0m" : "nein");
 	printf("\x1b[28;2H%d %s", g_count, g_count == 1 ? "Spiel" : "Spiele");
 }
 
@@ -179,7 +185,7 @@ static void drawList(int sel, int top)
 		if(i == sel) printf("\x1b[%d;1H\x1b[47;30m %-38.38s \x1b[0m", r + 2, g_games[i].shown);
 		else         printf("\x1b[%d;1H  %-38.38s", r + 2, g_games[i].shown);
 	}
-	printf("\x1b[30;1H\x1b[90m A Starten   START Beenden\x1b[0m");
+	printf("\x1b[30;1H\x1b[90m A Starten  Y HOME-Symbol  START Beenden\x1b[0m");
 }
 
 // returns true when the console restarts (never returns then); false: back to the list
@@ -242,11 +248,104 @@ static bool startGame(const Game *g)
 	return false;
 }
 
+static void waitAB(void)
+{
+	while(aptMainLoop())
+	{
+		hidScanInput();
+		if(hidKeysDown() & (KEY_A | KEY_B)) return;
+		gspWaitForVBlank();
+	}
+}
+
+// the name on the HOME menu: the file name without the (Region) parts
+static void homeTitle(char *out, size_t outSize, const char *file)
+{
+	char tmp[256];
+	snprintf(tmp, sizeof(tmp), "%s", file);
+	char *dot = strrchr(tmp, '.');
+	if(dot) *dot = 0;
+	size_t o = 0;
+	int depth = 0;
+	for(const char *p = tmp; *p && o + 1 < outSize; p++)
+	{
+		if(*p == '(' || *p == '[') { depth++; continue; }
+		if(*p == ')' || *p == ']') { if(depth) depth--; continue; }
+		if(!depth) out[o++] = *p;
+	}
+	while(o && out[o - 1] == ' ') o--;
+	out[o] = 0;
+}
+
+static void homeIcon(Game *g)
+{
+	consoleSelect(&g_bot);
+	consoleClear();
+	char err[128] = "";
+	if(g->fwd)
+	{
+		printf("\x1b[2;1H \x1b[33m%.38s\x1b[0m\n\n", g->shown);
+		printf(" Symbol vom HOME-Bildschirm entfernen?\n (ROM und Spielstand bleiben.)\n\n");
+		printf(" \x1b[90mA Entfernen   B Abbrechen\x1b[0m");
+		while(aptMainLoop())
+		{
+			hidScanInput();
+			const u32 k = hidKeysDown();
+			if(k & KEY_B) return;
+			if(k & KEY_A) break;
+			gspWaitForVBlank();
+		}
+		consoleClear();
+		if(fwdRemove(g->fwd, err, sizeof(err)))
+		{
+			g->fwd = 0;
+			printf("\x1b[2;1H \x1b[32mEntfernt.\x1b[0m");
+		}
+		else printf("\x1b[2;1H \x1b[31m%s\x1b[0m", err);
+		printf("\n\n \x1b[90mA weiter\x1b[0m");
+		waitAB();
+		return;
+	}
+
+	printf("\x1b[2;1H \x1b[33m%.38s\x1b[0m\n\n", g->shown);
+	printf(" Boxart wird geladen...\n");
+	gspWaitForVBlank();
+	char base[256];
+	snprintf(base, sizeof(base), "%s", g->file);
+	char *dot = strrchr(base, '.');
+	if(dot) *dot = 0;
+	int w = 0, h = 0;
+	bool fromNet = false;
+	u8 *art = boxartLoad(base, &w, &h, &fromNet);
+	printf(art ? " Boxart: %s\n" : " Keine Boxart gefunden - Symbol ohne Bild.\n",
+	       fromNet ? "heruntergeladen" : "vorhanden");
+	u8 icon[48 * 48 * 4];
+	boxartMakeIcon(icon, art, w, h);
+	if(art) boxartFree(art);
+
+	printf(" Symbol wird installiert...\n");
+	gspWaitForVBlank();
+	char title[64], path[300];
+	homeTitle(title, sizeof(title), g->file);
+	snprintf(path, sizeof(path), ROM_DIR "/%s", g->file);
+	u64 tid = 0;
+	if(fwdInstall(path, title, icon, &tid, err, sizeof(err)))
+	{
+		g->fwd = tid;
+		printf("\n \x1b[32mFertig.\x1b[0m Das Symbol liegt auf dem\n HOME-Bildschirm (als Geschenk, bis\n zum ersten Start).\n\n");
+		printf(" Starten: Symbol antippen, X halten.");
+	}
+	else printf("\n \x1b[31m%s\x1b[0m", err);
+	printf("\n\n \x1b[90mA weiter\x1b[0m");
+	waitAB();
+}
+
 int main(void)
 {
 	gfxInitDefault();
 	consoleInit(GFX_TOP, &g_top);
 	consoleInit(GFX_BOTTOM, &g_bot);
+	amInit();
 
 	// a start without X (restarted into the HOME menu) left it: else the FIRM list would be
 	// skipped next time
@@ -276,6 +375,11 @@ int main(void)
 				startGame(&g_games[sel]);
 				redraw = true;
 			}
+			if(down & KEY_Y)
+			{
+				homeIcon(&g_games[sel]);
+				redraw = true;
+			}
 		}
 		if(sel < top) top = sel;
 		if(sel >= top + LIST_ROWS) top = sel - LIST_ROWS + 1;
@@ -289,6 +393,7 @@ int main(void)
 		gspWaitForVBlank();
 	}
 
+	amExit();
 	gfxExit();
 	return 0;
 }
