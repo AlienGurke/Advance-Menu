@@ -192,20 +192,90 @@ void boxartMakeIcon(u8 *icon, const u8 *art, int w, int h)
 		for(int x = 0; x <= (y < 8 ? y : 15 - y) * 2; x++) put(icon, 48, 20 + x, 18 + y, 83, 74, 183, 255);
 }
 
+static u8 clamp8(int v) { return (u8)(v < 0 ? 0 : v > 255 ? 255 : v); }
+
+// over: alpha blending onto what is already there (for the soft shadow)
+static void blend(u8 *img, int stride, int x, int y, u8 r, u8 g, u8 b, u8 a)
+{
+	u8 *p = img + (y * stride + x) * 4;
+	const int ia = 255 - a, oa = a + p[3] * ia / 255;
+	if(!oa) return;
+	p[0] = (u8)((r * a + p[0] * p[3] * ia / 255) / oa);
+	p[1] = (u8)((g * a + p[1] * p[3] * ia / 255) / oa);
+	p[2] = (u8)((b * a + p[2] * p[3] * ia / 255) / oa);
+	p[3] = (u8)oa;
+}
+
+// the box art's main colour (without the white and black of logos and edges): the cartridge
+// takes it, so every game gets its own colour (Emerald green, Ruby red, ...)
+static void mainColour(const u8 *art, int w, int h, int *r, int *g, int *b)
+{
+	long sr = 0, sg = 0, sb = 0, n = 0;
+	for(int y = 0; y < h; y += 2)
+		for(int x = 0; x < w; x += 2)
+		{
+			const u8 *p = art + (y * w + x) * 4;
+			const int mx = p[0] > p[1] ? (p[0] > p[2] ? p[0] : p[2]) : (p[1] > p[2] ? p[1] : p[2]);
+			const int mn = p[0] < p[1] ? (p[0] < p[2] ? p[0] : p[2]) : (p[1] < p[2] ? p[1] : p[2]);
+			if(mx < 40 || mn > 215 || mx - mn < 40) continue; // grey, black, white
+			sr += p[0]; sg += p[1]; sb += p[2]; n++;
+		}
+	if(n < 50) { *r = 120; *g = 110; *b = 200; return; }
+	*r = (int)(sr / n); *g = (int)(sg / n); *b = (int)(sb / n);
+}
+
 void boxartMakeBanner(u8 *banner, const u8 *art, int w, int h)
 {
-	// 256 x 128, transparent; a large cartridge (own design) with the box art as its label
+	// 256 x 128, transparent. A cartridge of our own design: rounded plastic body in the game's
+	// colour, shaded top to bottom with light and dark edges, a slot at the top, grip ribs at the
+	// bottom, the box art as an inset label, and a soft shadow below.
 	memset(banner, 0, 256 * 128 * 4);
-	const int x0 = 70, x1 = 185, y0 = 2, y1 = 125;
-	rect(banner, 256, x0, y0, x1, y1, 38, 33, 92);                  // outline
-	rect(banner, 256, x0 + 2, y0 + 2, x1 - 2, y1 - 2, 83, 74, 183); // body
-	for(int k = 0; k < 4; k++)                                       // rounded corners
-		for(int j = 0; j < 4 - k; j++)
+	int cr, cg, cb;
+	if(art) mainColour(art, w, h, &cr, &cg, &cb);
+	else { cr = 120; cg = 110; cb = 200; }
+	// a little darker and calmer than the picture: plastic, not poster
+	const int grey = (cr + cg + cb) / 3;
+	cr = (cr * 3 + grey) / 4 * 85 / 100; cg = (cg * 3 + grey) / 4 * 85 / 100; cb = (cb * 3 + grey) / 4 * 85 / 100;
+
+	const int x0 = 76, x1 = 179, y0 = 4, y1 = 119, rad = 6;
+	// shadow
+	for(int y = y1 - 2; y < 128; y++)
+		for(int x = x0 + 4; x <= x1 + 4 && x < 256; x++)
 		{
-			put(banner, 256, x0 + j, y0 + k, 0, 0, 0, 0); put(banner, 256, x1 - j, y0 + k, 0, 0, 0, 0);
-			put(banner, 256, x0 + j, y1 - k, 0, 0, 0, 0); put(banner, 256, x1 - j, y1 - k, 0, 0, 0, 0);
+			const int d = y - (y1 - 2);
+			blend(banner, 256, x, y, 0, 0, 0, (u8)(d < 6 ? 70 - d * 10 : 0));
 		}
-	rect(banner, 256, x0 + 22, y0, x1 - 22, y0 + 8, 60, 52, 137);   // notch
-	rect(banner, 256, x0 + 8, y0 + 16, x1 - 8, y1 - 10, 238, 237, 254);
-	if(art) cover(banner, 256, x0 + 11, y0 + 19, (x1 - 11) - (x0 + 11) + 1, (y1 - 13) - (y0 + 19) + 1, art, w, h);
+	// body
+	for(int y = y0; y <= y1; y++)
+		for(int x = x0; x <= x1; x++)
+		{
+			// rounded corners (top corners round, bottom corners round)
+			int dx = 0, dy = 0;
+			if(x < x0 + rad) dx = x0 + rad - x; else if(x > x1 - rad) dx = x - (x1 - rad);
+			if(y < y0 + rad) dy = y0 + rad - y; else if(y > y1 - rad) dy = y - (y1 - rad);
+			if(dx * dx + dy * dy > rad * rad) continue;
+			const int t = (y - y0) * 40 / (y1 - y0); // shading: +20 at the top, -20 at the bottom
+			int r = cr + 20 - t, g = cg + 20 - t, b = cb + 20 - t;
+			if(x <= x0 + 2 || y <= y0 + 2) { r += 35; g += 35; b += 35; }          // light edge
+			else if(x >= x1 - 2 || y >= y1 - 2) { r -= 45; g -= 45; b -= 45; }     // dark edge
+			put(banner, 256, x, y, clamp8(r), clamp8(g), clamp8(b), 255);
+		}
+	// slot at the top
+	for(int y = y0; y <= y0 + 7; y++)
+		for(int x = x0 + 26; x <= x1 - 26; x++)
+			put(banner, 256, x, y, clamp8(cr - 55), clamp8(cg - 55), clamp8(cb - 55), 255);
+	// grip ribs at the bottom
+	for(int k = 0; k < 3; k++)
+		for(int x = x0 + 30; x <= x1 - 30; x++)
+		{
+			put(banner, 256, x, y1 - 12 + k * 3, clamp8(cr - 40), clamp8(cg - 40), clamp8(cb - 40), 255);
+			put(banner, 256, x, y1 - 11 + k * 3, clamp8(cr + 30), clamp8(cg + 30), clamp8(cb + 30), 255);
+		}
+	// label: inset (dark line top/left, light bottom/right), white border, the box art
+	const int lx0 = x0 + 9, lx1 = x1 - 9, ly0 = y0 + 13, ly1 = y1 - 18;
+	rect(banner, 256, lx0 - 1, ly0 - 1, lx1 + 1, ly1 + 1, clamp8(cr + 40), clamp8(cg + 40), clamp8(cb + 40));
+	rect(banner, 256, lx0 - 1, ly0 - 1, lx1, ly0 - 1, clamp8(cr - 60), clamp8(cg - 60), clamp8(cb - 60));
+	rect(banner, 256, lx0 - 1, ly0 - 1, lx0 - 1, ly1, clamp8(cr - 60), clamp8(cg - 60), clamp8(cb - 60));
+	rect(banner, 256, lx0, ly0, lx1, ly1, 245, 245, 245);
+	if(art) cover(banner, 256, lx0 + 2, ly0 + 2, lx1 - lx0 - 3, ly1 - ly0 - 3, art, w, h);
 }
