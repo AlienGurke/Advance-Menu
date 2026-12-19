@@ -1,3 +1,33 @@
+# Advance Menu
+
+GBA-Spiele auf der eingebauten GBA-Hardware des 3DS starten – aus einem eigenen Menü oder direkt
+über ein Symbol auf dem HOME-Bildschirm. Ein Fork von
+[open_agb_firm](https://github.com/profi200/open_agb_firm) (GPL-3.0); Luma3DS bleibt unverändert.
+
+**Getestet (New 3DS XL, Luma3DS):**
+
+- **Advance Menu (FIRM)** – `luma/payloads/x_advance_menu.firm`, startet mit gehaltenem X.
+  HOME im Spiel speichert und startet den 3DS neu: mit gehaltenem X zurück in die Spieleliste,
+  sonst ins HOME-Menü. Jede Sitzung kommt mit Start und Ende in
+  `/3ds/open_agb_firm/playlog.txt`. Der untere Bildschirm geht nach ein paar Sekunden aus.
+- **Advance Menu (App)** – zeigt die Spiele aus `/roms/gba/`. A startet ein Spiel (X halten,
+  der 3DS startet neu), Y legt ein Spiel als eigenes Symbol auf den HOME-Bildschirm (Symbol:
+  Boxart, Banner: ein Modul mit der Boxart als Etikett).
+
+Die Boxart kommt aus [libretro-thumbnails](https://github.com/libretro-thumbnails/Nintendo_-_Game_Boy_Advance)
+über den Dateinamen (No-Intro-Name) und wird in `/3ds/advance_menu/boxart/` behalten.
+
+## Einrichten
+
+1. Aus dem neuesten [Build](../../actions) das Artefakt **Advance-Menu** auf die SD-Karte
+   kopieren (`luma/payloads/x_advance_menu.firm`, `3ds/open_agb_firm/gba_db.bin`).
+2. **Advance-Menu-App**: `AdvanceMenu.cia` installieren (oder `AdvanceMenu.3dsx` im Homebrew
+   Launcher).
+3. GBA-ROMs (`.gba`) nach `/roms/gba/`. Spielstände liegen als `.sav` in
+   `/3ds/open_agb_firm/saves/`.
+
+---
+
 # open_agb_firm
 open_agb_firm is a bare metal interface for *natively* running GBA games and homebrew using the 3DS's built-in GBA hardware.
 
