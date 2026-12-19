@@ -92,9 +92,11 @@ void boxartShutdown(void)
 static volatile bool g_abort = false;
 static bool g_lockReady = false;
 
+static LightLock g_fileLock; // making pictures: one thread at a time (the same .part files)
+
 void boxartInit(void)
 {
-	if(!g_lockReady) { LightLock_Init(&g_netLock); g_lockReady = true; }
+	if(!g_lockReady) { LightLock_Init(&g_netLock); LightLock_Init(&g_fileLock); g_lockReady = true; }
 }
 
 void boxartAbort(void) { g_abort = true; }
@@ -217,31 +219,81 @@ void boxartFree(u8 *px) { stbi_image_free(px); }
 
 #define ICON_DIR "sdmc:/3ds/advance_menu/icons"
 
-bool boxartIcon(const char *romName, u8 *icon)
+#define BANNER_DIR "sdmc:/3ds/advance_menu/banners"
+#define BANNER_MAGIC "AMB2" // the banner design: a new design makes them again
+
+static bool readExact(const char *file, u8 *buf, size_t n, const char *magic)
 {
-	char name[256], file[320];
-	thumbName(name, sizeof(name), romName);
-	snprintf(file, sizeof(file), ICON_DIR "/%s.rgba", name);
 	FILE *f = fopen(file, "rb");
-	if(f)
-	{
-		const bool ok = fread(icon, 1, 48 * 48 * 4, f) == 48 * 48 * 4;
-		fclose(f);
-		if(ok) return true;
-	}
+	if(!f) return false;
+	char head[4] = {0};
+	bool ok = !magic || (fread(head, 1, 4, f) == 4 && memcmp(head, magic, 4) == 0);
+	ok = ok && fread(buf, 1, n, f) == n;
+	fclose(f);
+	return ok;
+}
+
+static void writeExact(const char *file, const u8 *buf, size_t n, const char *magic)
+{
+	char tmp[340];
+	snprintf(tmp, sizeof(tmp), "%s.part", file);
+	FILE *f = fopen(tmp, "wb");
+	if(!f) return;
+	bool ok = (!magic || fwrite(magic, 1, 4, f) == 4) && fwrite(buf, 1, n, f) == n;
+	ok = fclose(f) == 0 && ok;
+	if(ok) { remove(file); ok = rename(tmp, file) == 0; }
+	if(!ok) remove(tmp);
+}
+
+static bool picturesLocked(const char *romName, u8 *icon, u8 *banner);
+
+bool boxartPictures(const char *romName, u8 *icon, u8 *banner)
+{
+	boxartInit();
+	LightLock_Lock(&g_fileLock);
+	const bool ok = picturesLocked(romName, icon, banner);
+	LightLock_Unlock(&g_fileLock);
+	return ok;
+}
+
+static bool picturesLocked(const char *romName, u8 *icon, u8 *banner)
+{
+	char name[256], iconFile[320], bannerFile[320];
+	thumbName(name, sizeof(name), romName);
+	snprintf(iconFile, sizeof(iconFile), ICON_DIR "/%s.rgba", name);
+	snprintf(bannerFile, sizeof(bannerFile), BANNER_DIR "/%s.rgba", name);
+	const bool iconOk = !icon || readExact(iconFile, icon, 48 * 48 * 4, NULL);
+	const bool bannerOk = !banner || readExact(bannerFile, banner, 256 * 128 * 4, BANNER_MAGIC);
+	if(iconOk && bannerOk) return true;
+
+	// made once from the box art (decoding it takes long), then kept small on the SD
 	int w, h;
 	u8 *art = boxartLoadCached(romName, &w, &h);
-	boxartMakeIcon(icon, art, w, h);
 	if(!art) return false;
-	boxartFree(art);
-	mkdir(ICON_DIR, 0777);
-	f = fopen(file, "wb");
-	if(f)
+	u8 *ic = malloc(48 * 48 * 4), *bn = malloc(256 * 128 * 4);
+	if(ic && bn)
 	{
-		const bool ok = fwrite(icon, 1, 48 * 48 * 4, f) == 48 * 48 * 4;
-		if(fclose(f) != 0 || !ok) remove(file);
+		boxartMakeIcon(ic, art, w, h);
+		boxartMakeBanner(bn, art, w, h);
+		mkdir(ICON_DIR, 0777);
+		mkdir(BANNER_DIR, 0777);
+		writeExact(iconFile, ic, 48 * 48 * 4, NULL);
+		writeExact(bannerFile, bn, 256 * 128 * 4, BANNER_MAGIC);
+		if(icon) memcpy(icon, ic, 48 * 48 * 4);
+		if(banner) memcpy(banner, bn, 256 * 128 * 4);
 	}
-	return true;
+	boxartFree(art);
+	const bool ok = ic && bn;
+	free(ic);
+	free(bn);
+	return ok;
+}
+
+bool boxartIcon(const char *romName, u8 *icon)
+{
+	if(boxartPictures(romName, icon, NULL)) return true;
+	boxartMakeIcon(icon, NULL, 0, 0);
+	return false;
 }
 
 // ---------------------------------------------------------------------------------------------

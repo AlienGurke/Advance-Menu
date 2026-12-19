@@ -30,6 +30,12 @@ void uiFrameEnd(void);
 // w x h RGBA pixels (w, h <= 512) into a picture; false: no memory
 bool uiPicLoad(UiPic *p, const u8 *rgba, int w, int h);
 void uiPicFree(UiPic *p);
+// the GPU layout of a picture (any thread): w x h RGBA into tiles of the next power of two;
+// out: uiTexBytes(w, h) bytes
+unsigned uiTexBytes(int w, int h);
+void uiSwizzle(u8 *out, const u8 *rgba, int w, int h);
+// a picture from uiSwizzle data (main thread)
+bool uiPicLoadTiled(UiPic *p, const u8 *tiled, int w, int h);
 void uiPicDraw(const UiPic *p, float x, float y, float scale);
 
 void uiRect(float x, float y, float w, float h, u32 colour);

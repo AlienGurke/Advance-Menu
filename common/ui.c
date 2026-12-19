@@ -56,13 +56,11 @@ static u32 pow2(int v)
 	return p;
 }
 
-bool uiPicLoad(UiPic *p, const u8 *rgba, int w, int h)
+unsigned uiTexBytes(int w, int h) { return pow2(w) * pow2(h) * 4; }
+
+void uiSwizzle(u8 *d, const u8 *rgba, int w, int h)
 {
-	uiPicFree(p);
-	if(w <= 0 || h <= 0 || w > 512 || h > 512) return false;
 	const u32 tw = pow2(w), th = pow2(h);
-	if(!C3D_TexInit(&p->tex, (u16)tw, (u16)th, GPU_RGBA8)) return false;
-	u8 *d = (u8 *)p->tex.data;
 	memset(d, 0, tw * th * 4);
 	for(int y = 0; y < h; y++)
 		for(int x = 0; x < w; x++)
@@ -72,12 +70,39 @@ bool uiPicLoad(UiPic *p, const u8 *rgba, int w, int h)
 			const u8 *s = rgba + (y * w + x) * 4;
 			d[o] = s[3]; d[o + 1] = s[2]; d[o + 2] = s[1]; d[o + 3] = s[0]; // ABGR
 		}
+}
+
+static bool picInit(UiPic *p, int w, int h)
+{
+	uiPicFree(p);
+	if(w <= 0 || h <= 0 || w > 512 || h > 512) return false;
+	return C3D_TexInit(&p->tex, (u16)pow2(w), (u16)pow2(h), GPU_RGBA8);
+}
+
+static void picDone(UiPic *p, int w, int h)
+{
+	const u32 tw = pow2(w), th = pow2(h);
 	C3D_TexFlush(&p->tex);
 	C3D_TexSetFilter(&p->tex, GPU_LINEAR, GPU_LINEAR);
 	C3D_TexSetWrap(&p->tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 	p->sub = (Tex3DS_SubTexture){ (u16)w, (u16)h, 0.0f, 1.0f, (float)w / tw, 1.0f - (float)h / th };
 	p->img = (C2D_Image){ &p->tex, &p->sub };
 	p->ok = true;
+}
+
+bool uiPicLoad(UiPic *p, const u8 *rgba, int w, int h)
+{
+	if(!picInit(p, w, h)) return false;
+	uiSwizzle((u8 *)p->tex.data, rgba, w, h);
+	picDone(p, w, h);
+	return true;
+}
+
+bool uiPicLoadTiled(UiPic *p, const u8 *tiled, int w, int h)
+{
+	if(!picInit(p, w, h)) return false;
+	memcpy(p->tex.data, tiled, uiTexBytes(w, h));
+	picDone(p, w, h);
 	return true;
 }
 

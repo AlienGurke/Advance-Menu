@@ -57,14 +57,34 @@ typedef struct
 	volatile u8 art;          // ART_*
 	volatile bool artChanged; // new box art: icon and banner again
 	UiPic icon;
-	bool iconTried;
+	volatile u8 iconState;    // ICON_*: made by the picture thread, put on the GPU by the main thread
+	u8 *iconTiled;            // ICON_TILED: GPU data waiting for the main thread
 } Game;
+
+enum { ICON_NONE = 0, ICON_WORKING, ICON_TILED, ICON_DONE };
 
 static Game g_games[MAX_GAMES];
 static int g_count = 0;
 
 static UiPic g_defIcon, g_banner, g_defBanner;
 static int g_bannerFor = -1;
+
+// pictures in a thread of their own (reading and decoding never stops the menu): icons near the
+// selection, the banners of the selection and its neighbours kept in memory as GPU data
+#define BANNER_SLOTS 7
+typedef struct
+{
+	int game;      // -1: free
+	bool ready;
+	u8 *tiled;     // NULL when ready: the plain cartridge (no box art)
+} BannerSlot;
+
+static BannerSlot g_slots[BANNER_SLOTS];
+static LightLock g_picLock;
+static LightEvent g_picEvent;
+static Thread g_picThread = NULL;
+static volatile bool g_picQuit = false;
+static volatile int g_wantSel = 0;
 
 // box art downloads in the background
 static Thread g_artThread = NULL;
@@ -412,16 +432,32 @@ static void playText(char *out, size_t size, const Game *g)
 static void artThread(void *arg)
 {
 	(void)arg;
-	for(int i = 0; i < g_count && !g_artQuit; i++)
+	u8 *icon = malloc(48 * 48 * 4), *banner = malloc(256 * 128 * 4);
+	while(!g_artQuit && icon && banner)
 	{
-		Game *g = &g_games[i];
-		if(g->art != ART_UNKNOWN) continue;
+		// the game nearest to the selection first
+		const int sel = g_wantSel;
+		int pick = -1;
+		for(int d = 0; d < g_count && pick < 0; d++)
+		{
+			if(sel + d < g_count && g_games[sel + d].art == ART_UNKNOWN) pick = sel + d;
+			else if(sel - d >= 0 && g_games[sel - d].art == ART_UNKNOWN) pick = sel - d;
+		}
+		if(pick < 0) break;
+		Game *g = &g_games[pick];
 		const int r = boxartFetch(g->base);
-		if(r == 1) { g->art = ART_CACHED; g->artChanged = true; }
+		if(r == 1)
+		{
+			boxartPictures(g->base, icon, banner); // icon and banner once, here (not in the menu)
+			g->art = ART_CACHED;
+			g->artChanged = true;
+		}
 		else if(r == 0) g->art = ART_MISSING;
 		else { g_artOffline = true; break; }
 		g_artDone++;
 	}
+	free(icon);
+	free(banner);
 	g_artRunning = false;
 }
 
@@ -440,7 +476,7 @@ static void startArtThread(void)
 	g_artRunning = true;
 	s32 prio = 0x30;
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-	g_artThread = threadCreate(artThread, NULL, 64 * 1024, prio + 1, -2, false);
+	g_artThread = threadCreate(artThread, NULL, 64 * 1024, prio + 2, -2, false);
 	if(!g_artThread) g_artRunning = false;
 }
 
@@ -457,61 +493,178 @@ static void stopArtThread(void)
 // ---------------------------------------------------------------------------------------------
 // pictures
 
-static void loadIcon(Game *g)
+static int slotFor(int game)
 {
-	g->iconTried = true;
-	u8 icon[48 * 48 * 4];
-	if(g->art != ART_CACHED) return;
-	if(boxartIcon(g->base, icon)) uiPicLoad(&g->icon, icon, 48, 48);
+	for(int k = 0; k < BANNER_SLOTS; k++)
+		if(g_slots[k].game == game) return k;
+	return -1;
 }
 
-static void updatePictures(int sel, int stableFrames)
+// one piece of work; false: nothing to do
+static bool picWork(void)
 {
-	// icons near the selection, at most one new per frame (decoding takes a moment)
-	bool loaded = false;
+	const int sel = g_wantSel;
+	if(sel < 0 || sel >= g_count) return false;
+
+	// 1. the banner of the selection, 2. icons near it, 3. banners left and right
+	int bannerGame = -1, iconGame = -1;
+	LightLock_Lock(&g_picLock);
+	if(slotFor(sel) < 0) bannerGame = sel;
+	for(int k = 0; k <= ICON_KEEP && bannerGame < 0 && iconGame < 0; k++)
+		for(int side = -1; side <= 1 && iconGame < 0; side += 2)
+		{
+			const int i = sel + k * side;
+			if(i >= 0 && i < g_count && g_games[i].iconState == ICON_NONE) iconGame = i;
+		}
+	for(int k = 1; k <= 2 && bannerGame < 0 && iconGame < 0; k++)
+		for(int side = -1; side <= 1 && bannerGame < 0; side += 2)
+		{
+			const int i = sel + k * side;
+			if(i >= 0 && i < g_count && slotFor(i) < 0) bannerGame = i;
+		}
+	int slot = -1;
+	if(iconGame >= 0) g_games[iconGame].iconState = ICON_WORKING;
+	else if(bannerGame >= 0)
+	{
+		// a free slot, else the one farthest from the selection
+		int far = -1;
+		for(int k = 0; k < BANNER_SLOTS; k++)
+		{
+			if(g_slots[k].game < 0) { slot = k; break; }
+			const int dist = abs(g_slots[k].game - sel);
+			if(g_slots[k].ready && dist > far) { far = dist; slot = k; }
+		}
+		if(slot >= 0)
+		{
+			free(g_slots[slot].tiled);
+			g_slots[slot] = (BannerSlot){ bannerGame, false, NULL };
+		}
+	}
+	LightLock_Unlock(&g_picLock);
+
+	if(iconGame >= 0)
+	{
+		Game *g = &g_games[iconGame];
+		u8 rgba[48 * 48 * 4];
+		u8 *tiled = NULL;
+		if(g->art == ART_CACHED && boxartPictures(g->base, rgba, NULL))
+		{
+			tiled = malloc(uiTexBytes(48, 48));
+			if(tiled) uiSwizzle(tiled, rgba, 48, 48);
+		}
+		LightLock_Lock(&g_picLock);
+		g->iconTiled = tiled;
+		g->iconState = tiled ? ICON_TILED : ICON_DONE; // DONE without picture: the plain icon
+		LightLock_Unlock(&g_picLock);
+		return true;
+	}
+	if(slot >= 0)
+	{
+		Game *g = &g_games[bannerGame];
+		u8 *rgba = malloc(256 * 128 * 4);
+		u8 *tiled = NULL;
+		if(rgba && g->art == ART_CACHED && boxartPictures(g->base, NULL, rgba))
+		{
+			tiled = malloc(uiTexBytes(256, 128));
+			if(tiled) uiSwizzle(tiled, rgba, 256, 128);
+		}
+		free(rgba);
+		LightLock_Lock(&g_picLock);
+		if(g_slots[slot].game == bannerGame && !g_slots[slot].ready)
+		{
+			g_slots[slot].tiled = tiled;
+			g_slots[slot].ready = true;
+		}
+		else free(tiled);
+		LightLock_Unlock(&g_picLock);
+		return true;
+	}
+	return false;
+}
+
+static void picThread(void *arg)
+{
+	(void)arg;
+	while(!g_picQuit)
+		if(!picWork()) LightEvent_Wait(&g_picEvent);
+}
+
+static void startPicThread(void)
+{
+	LightLock_Init(&g_picLock);
+	LightEvent_Init(&g_picEvent, RESET_ONESHOT);
+	for(int k = 0; k < BANNER_SLOTS; k++) g_slots[k] = (BannerSlot){ -1, false, NULL };
+	s32 prio = 0x30;
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	// on the second core where the system lets us (the menu keeps the first), else on this one -
+	// it then works while the menu waits for the screen
+	if(R_SUCCEEDED(APT_SetAppCpuTimeLimit(40))) g_picThread = threadCreate(picThread, NULL, 64 * 1024, prio + 1, 1, false);
+	if(!g_picThread) g_picThread = threadCreate(picThread, NULL, 64 * 1024, prio + 1, -2, false);
+}
+
+static void stopPicThread(void)
+{
+	if(!g_picThread) return;
+	g_picQuit = true;
+	LightEvent_Signal(&g_picEvent);
+	threadJoin(g_picThread, U64_MAX);
+	threadFree(g_picThread);
+	g_picThread = NULL;
+	for(int k = 0; k < BANNER_SLOTS; k++) free(g_slots[k].tiled);
+	for(int i = 0; i < g_count; i++) free(g_games[i].iconTiled);
+}
+
+// main thread, at the start of a frame (no texture in use): what the picture thread made goes to
+// the GPU
+static void updatePictures(int sel)
+{
+	bool wake = false;
+	if(g_wantSel != sel) { g_wantSel = sel; wake = true; }
+	LightLock_Lock(&g_picLock);
 	for(int i = 0; i < g_count; i++)
 	{
 		Game *g = &g_games[i];
 		const int dist = abs(i - sel);
-		if(g->artChanged && dist <= ICON_KEEP)
+		if(g->artChanged && g->iconState != ICON_WORKING)
 		{
+			// new box art: icon and banner again
 			g->artChanged = false;
 			uiPicFree(&g->icon);
-			g->iconTried = false;
+			free(g->iconTiled);
+			g->iconTiled = NULL;
+			g->iconState = ICON_NONE;
+			const int k = slotFor(i);
+			if(k >= 0 && g_slots[k].ready) { free(g_slots[k].tiled); g_slots[k] = (BannerSlot){ -1, false, NULL }; }
 			if(i == g_bannerFor) g_bannerFor = -1;
+			wake = true;
 		}
-		if(dist > ICON_KEEP + 2) { uiPicFree(&g->icon); g->iconTried = false; continue; }
-	}
-	for(int k = 0; k <= ICON_KEEP && !loaded; k++)
-		for(int s = -1; s <= 1 && !loaded; s += 2)
+		if(g->iconState == ICON_TILED && dist <= ICON_KEEP + 2)
 		{
-			const int i = sel + k * s;
-			if(i < 0 || i >= g_count || g_games[i].iconTried) continue;
-			loadIcon(&g_games[i]);
-			loaded = true;
-			if(k == 0) break;
+			uiPicLoadTiled(&g->icon, g->iconTiled, 48, 48);
+			free(g->iconTiled);
+			g->iconTiled = NULL;
+			g->iconState = ICON_DONE;
 		}
-
-	// the big cartridge once the selection stays
-	if(g_count && g_bannerFor != sel && stableFrames >= 6)
+		else if(dist > ICON_KEEP + 2 && (g->iconState == ICON_DONE || g->iconState == ICON_TILED))
+		{
+			uiPicFree(&g->icon);
+			free(g->iconTiled);
+			g->iconTiled = NULL;
+			g->iconState = ICON_NONE;
+		}
+	}
+	if(g_count && g_bannerFor != sel)
 	{
-		Game *g = &g_games[sel];
-		g_bannerFor = sel;
-		uiPicFree(&g_banner);
-		int w, h;
-		u8 *art = g->art == ART_CACHED ? boxartLoadCached(g->base, &w, &h) : NULL;
-		if(art)
+		const int k = slotFor(sel);
+		if(k >= 0 && g_slots[k].ready)
 		{
-			u8 *px = malloc(256 * 128 * 4);
-			if(px)
-			{
-				boxartMakeBanner(px, art, w, h);
-				uiPicLoad(&g_banner, px, 256, 128);
-				free(px);
-			}
-			boxartFree(art);
+			if(g_slots[k].tiled) uiPicLoadTiled(&g_banner, g_slots[k].tiled, 256, 128);
+			else uiPicFree(&g_banner);
+			g_bannerFor = sel;
 		}
 	}
+	LightLock_Unlock(&g_picLock);
+	if(wake) LightEvent_Signal(&g_picEvent);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -537,7 +690,8 @@ static void drawTop(int sel)
 		return;
 	}
 	const Game *g = &g_games[sel];
-	const UiPic *b = (g_bannerFor == sel && g_banner.ok) ? &g_banner : &g_defBanner;
+	// until the new banner is there (a frame or two) the last one stays
+	const UiPic *b = g_banner.ok && g_bannerFor >= 0 ? &g_banner : &g_defBanner;
 	uiPicDraw(b, (SCREEN_TOP_W - 256) / 2, 34, 1.0f);
 	uiText(g->name, SCREEN_TOP_W / 2, 166, 0.68f, C_TEXT, UI_CENTRE, SCREEN_TOP_W - 24);
 	playText(t, sizeof(t), g);
@@ -730,15 +884,17 @@ static bool makeIcon(int idx, Overlay *ov, char *status, size_t statusSize, char
 	snprintf(ov->text, sizeof(ov->text), "%s%s%s", first, *first ? "\n" : "", L("Boxart wird geladen\xE2\x80\xA6", "Loading box art\xE2\x80\xA6"));
 	frame(idx, ov);
 	frame(idx, ov);
-	int w = 0, h = 0;
-	bool fromNet = false;
-	u8 *art = boxartLoad(g->base, &w, &h, &fromNet);
-	if(art && g->art != ART_CACHED) { g->art = ART_CACHED; g->artChanged = true; }
+	const bool had = boxartCached(g->base);
+	const bool art = had || boxartFetch(g->base) == 1;
 	u8 icon[48 * 48 * 4];
-	if(!(art && boxartIcon(g->base, icon))) boxartMakeIcon(icon, art, w, h);
 	u8 *banner = art ? malloc(256 * 128 * 4) : NULL;
-	if(banner) boxartMakeBanner(banner, art, w, h);
-	if(art) boxartFree(art);
+	if(!banner || !boxartPictures(g->base, icon, banner))
+	{
+		boxartMakeIcon(icon, NULL, 0, 0);
+		free(banner);
+		banner = NULL;
+	}
+	if(art && !had) { g->art = ART_CACHED; g->artChanged = true; }
 	snprintf(status, statusSize, "%s", art ? "" : L("Keine Boxart gefunden - Symbol ohne Bild.", "No box art found - icon without picture."));
 
 	snprintf(ov->text, sizeof(ov->text), "%s%s%s", first, *first ? "\n" : "", L("Symbol wird installiert\xE2\x80\xA6", "Installing the icon\xE2\x80\xA6"));
@@ -949,6 +1105,7 @@ static void settingsMenu(int sel)
 
 int main(void)
 {
+	osSetSpeedupEnable(true); // New 3DS: 804 MHz
 	gfxInitDefault();
 	if(!uiInit())
 	{
@@ -988,10 +1145,11 @@ int main(void)
 	scanGames();
 	readPlayLog();
 	syncPlayTime();
+	startPicThread();
 	startArtThread();
 	hidSetRepeatParameters(15, 4);
 
-	int sel = 0, stable = 0;
+	int sel = 0;
 	while(aptMainLoop())
 	{
 		hidScanInput();
@@ -1002,7 +1160,6 @@ int main(void)
 
 		if(g_count > 0)
 		{
-			const int old = sel;
 			if(rep & (KEY_RIGHT | KEY_DOWN)) sel = sel + 1 < g_count ? sel + 1 : sel;
 			if(rep & (KEY_LEFT | KEY_UP)) sel = sel > 0 ? sel - 1 : 0;
 			if(rep & KEY_R) sel = sel + 5 < g_count ? sel + 5 : g_count - 1;
@@ -1018,23 +1175,22 @@ int main(void)
 					else if(i >= 0 && i < g_count) sel = i;
 				}
 			}
-			if(sel != old) stable = 0;
 			if(down & KEY_A) startGame(sel);
 			if(down & KEY_Y) homeIcon(sel);
 			if(down & KEY_SELECT) settingsMenu(sel);
 		}
-		stable++;
 		g_scroll += (sel - g_scroll) * 0.35f;
 		if(fabsf(sel - g_scroll) < 0.01f) g_scroll = sel;
 		// pictures are changed only here: the previous frame is finished (no texture in use)
 		uiFrameBegin();
-		updatePictures(sel, stable);
+		updatePictures(sel);
 		drawTop(sel);
 		drawBottom(sel, NULL);
 		uiFrameEnd();
 	}
 
 	stopArtThread();
+	stopPicThread();
 	if(!g_artThread) boxartShutdown(); // (a download still running keeps it)
 	for(int i = 0; i < g_count; i++) uiPicFree(&g_games[i].icon);
 	uiPicFree(&g_banner);
