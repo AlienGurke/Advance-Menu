@@ -104,11 +104,10 @@ void boxartShutdown(void)
 static volatile bool g_abort = false;
 static bool g_lockReady = false;
 
-static LightLock g_fileLock; // making pictures: one thread at a time (the same .part files)
 
 void boxartInit(void)
 {
-	if(!g_lockReady) { LightLock_Init(&g_netLock); LightLock_Init(&g_fileLock); g_lockReady = true; }
+	if(!g_lockReady) { LightLock_Init(&g_netLock); g_lockReady = true; }
 }
 
 void boxartAbort(void) { g_abort = true; }
@@ -170,54 +169,125 @@ static int download(const char *url, Buf *b)
 	return r;
 }
 
+// ---------------------------------------------------------------------------------------------
+// pictures on the SD: one file per game, sdmc:/3ds/advance_menu/cache/<name>.bin =
+// "AMC1" + icon (48x48 RGBA) + banner (256x128 RGBA) + "END1". Made once from the box art
+// (downloaded into memory - the PNG itself is not kept). Written in one go into a file created
+// at its full size: the 3DS takes seconds to grow a file piece by piece on large SD cards.
+
+#define CACHE_DIR   "sdmc:/3ds/advance_menu/cache"
+#define CACHE_MAGIC "AMC1" // the design of icon and banner: a new design makes them again
+#define CACHE_END   "END1"
+#define ICON_BYTES   (48 * 48 * 4)
+#define BANNER_BYTES (256 * 128 * 4)
+#define CACHE_BYTES  (4 + ICON_BYTES + BANNER_BYTES + 4)
+
 static void cachePath(char *file, size_t size, const char *romName)
+{
+	char name[256];
+	thumbName(name, sizeof(name), romName);
+	snprintf(file, size, CACHE_DIR "/%s.bin", name);
+}
+
+// box art PNG of older versions (sdmc:/3ds/advance_menu/boxart/<name>.png)
+static void pngPath(char *file, size_t size, const char *romName)
 {
 	char name[256];
 	thumbName(name, sizeof(name), romName);
 	snprintf(file, size, BOXART_DIR "/%s.png", name);
 }
 
-bool boxartCached(const char *romName)
+// a whole file in one go: created at its full size (one allocation), one write
+static bool writeWhole(const char *path, const void *data, u32 size)
+{
+	if(strncmp(path, "sdmc:", 5) != 0) return false;
+	static u16 wpath[512];
+	static LightLock lock;
+	static bool ready = false;
+	if(!ready) { LightLock_Init(&lock); ready = true; }
+	LightLock_Lock(&lock);
+	const ssize_t n = utf8_to_utf16(wpath, (const u8 *)path + 5, 511);
+	bool ok = n > 0;
+	if(ok)
+	{
+		wpath[n] = 0;
+		const FS_Path fp = { PATH_UTF16, (u32)(n + 1) * 2, wpath };
+		FS_Archive sd;
+		ok = R_SUCCEEDED(FSUSER_OpenArchive(&sd, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, "")));
+		if(ok)
+		{
+			FSUSER_DeleteFile(sd, fp);
+			Handle h;
+			ok = R_SUCCEEDED(FSUSER_CreateFile(sd, fp, 0, size)) &&
+			     R_SUCCEEDED(FSUSER_OpenFile(&h, sd, fp, FS_OPEN_WRITE, 0));
+			if(ok)
+			{
+				u32 written = 0;
+				ok = R_SUCCEEDED(FSFILE_Write(h, &written, 0, data, size, 0)) && written == size;
+				FSFILE_Close(h);
+			}
+			if(!ok) FSUSER_DeleteFile(sd, fp);
+			FSUSER_CloseArchive(sd);
+		}
+	}
+	LightLock_Unlock(&lock);
+	return ok;
+}
+
+static bool readCache(const char *romName, u8 *icon, u8 *banner)
 {
 	char file[300];
 	cachePath(file, sizeof(file), romName);
-	struct stat st;
-	return stat(file, &st) == 0;
+	FILE *f = fopen(file, "rb");
+	if(!f) return false;
+	u8 *buf = malloc(CACHE_BYTES);
+	bool ok = buf && fread(buf, 1, CACHE_BYTES, f) == CACHE_BYTES && memcmp(buf, CACHE_MAGIC, 4) == 0 &&
+	          memcmp(buf + CACHE_BYTES - 4, CACHE_END, 4) == 0;
+	fclose(f);
+	if(ok && icon) memcpy(icon, buf + 4, ICON_BYTES);
+	if(ok && banner) memcpy(banner, buf + 4 + ICON_BYTES, BANNER_BYTES);
+	free(buf);
+	return ok;
 }
 
-int boxartFetch(const char *romName)
+// icon and banner from decoded box art, onto the SD (and into icon / banner if not NULL)
+static bool makeCache(const char *romName, const u8 *art, int w, int h, u8 *icon, u8 *banner)
 {
-	char name[256], file[300], enc[768], url[1024];
+	u8 *buf = malloc(CACHE_BYTES);
+	if(!buf) return false;
+	const double t0 = dlogMs();
+	memcpy(buf, CACHE_MAGIC, 4);
+	boxartMakeIcon(buf + 4, art, w, h);
+	boxartMakeBanner(buf + 4 + ICON_BYTES, art, w, h);
+	memcpy(buf + CACHE_BYTES - 4, CACHE_END, 4);
+	const double t1 = dlogMs();
+	mkdir("sdmc:/3ds", 0777);
+	mkdir("sdmc:/3ds/advance_menu", 0777);
+	mkdir(CACHE_DIR, 0777);
+	char file[300];
 	cachePath(file, sizeof(file), romName);
+	const bool written = writeWhole(file, buf, CACHE_BYTES);
+	dlog("pictures %.40s: make %.0f, write %.0f ms%s (%dx%d)", romName, t1 - t0, dlogMs() - t1, written ? "" : " FAILED", w, h);
+	if(icon) memcpy(icon, buf + 4, ICON_BYTES);
+	if(banner) memcpy(banner, buf + 4 + ICON_BYTES, BANNER_BYTES);
+	free(buf);
+	return true;
+}
+
+bool boxartCached(const char *romName)
+{
+	char file[300];
 	struct stat st;
-	if(stat(file, &st) == 0) return 1;
-	thumbName(name, sizeof(name), romName);
-	urlEncode(enc, sizeof(enc), name);
-	snprintf(url, sizeof(url), BOXART_URL "%s.png", enc);
-	Buf b = {0};
-	const int r = download(url, &b);
-	if(r == 1)
-	{
-		mkdir("sdmc:/3ds", 0777);
-		mkdir("sdmc:/3ds/advance_menu", 0777);
-		mkdir(BOXART_DIR, 0777);
-		// written under another name first: a half-written file is never taken for a picture
-		char tmp[310];
-		snprintf(tmp, sizeof(tmp), "%s.part", file);
-		FILE *f = fopen(tmp, "wb");
-		bool ok = f && fwrite(b.data, 1, b.len, f) == b.len;
-		if(f) ok = fclose(f) == 0 && ok;
-		if(ok) ok = rename(tmp, file) == 0;
-		if(!ok) remove(tmp);
-	}
-	free(b.data);
-	return r;
+	cachePath(file, sizeof(file), romName);
+	if(stat(file, &st) == 0) return true;
+	pngPath(file, sizeof(file), romName);
+	return stat(file, &st) == 0;
 }
 
 u8 *boxartLoadCached(const char *romName, int *w, int *h)
 {
 	char file[300];
-	cachePath(file, sizeof(file), romName);
+	pngPath(file, sizeof(file), romName);
 	Buf b = {0};
 	if(!readFile(file, &b)) { free(b.data); return NULL; }
 	int n;
@@ -226,132 +296,69 @@ u8 *boxartLoadCached(const char *romName, int *w, int *h)
 	return px;
 }
 
-u8 *boxartLoad(const char *romName, int *w, int *h, bool *fromNet)
-{
-	*fromNet = false;
-	u8 *px = boxartLoadCached(romName, w, h);
-	if(px) return px;
-	if(boxartFetch(romName) != 1) return NULL;
-	*fromNet = true;
-	return boxartLoadCached(romName, w, h);
-}
-
 void boxartFree(u8 *px) { stbi_image_free(px); }
-
-#define ICON_DIR "sdmc:/3ds/advance_menu/icons"
-
-#define BANNER_DIR "sdmc:/3ds/advance_menu/banners"
-#define BANNER_MAGIC "AMB2" // the banner design: a new design makes them again
-
-static bool readExact(const char *file, u8 *buf, size_t n, const char *magic)
-{
-	FILE *f = fopen(file, "rb");
-	if(!f) return false;
-	char head[4] = {0};
-	bool ok = !magic || (fread(head, 1, 4, f) == 4 && memcmp(head, magic, 4) == 0);
-	ok = ok && fread(buf, 1, n, f) == n;
-	fclose(f);
-	return ok;
-}
-
-static void writeExact(const char *file, const u8 *buf, size_t n, const char *magic)
-{
-	char tmp[360];
-	u32 id = 0;
-	svcGetThreadId(&id, CUR_THREAD_HANDLE);
-	snprintf(tmp, sizeof(tmp), "%s.%lu.part", file, (unsigned long)id); // own name per thread
-	FILE *f = fopen(tmp, "wb");
-	if(!f) return;
-	bool ok = (!magic || fwrite(magic, 1, 4, f) == 4) && fwrite(buf, 1, n, f) == n;
-	ok = fclose(f) == 0 && ok;
-	if(ok) { remove(file); ok = rename(tmp, file) == 0; }
-	if(!ok) remove(tmp);
-}
-
-static bool picturesLocked(const char *romName, u8 *icon, u8 *banner);
 
 bool boxartPictures(const char *romName, u8 *icon, u8 *banner)
 {
-	return picturesLocked(romName, icon, banner);
+	if(readCache(romName, icon, banner)) return true;
+	// box art of an older version still there: made from it once
+	const double t0 = dlogMs();
+	int w, h;
+	u8 *art = boxartLoadCached(romName, &w, &h);
+	if(!art) return false;
+	dlog("pictures %.40s: PNG read+decode %.0f ms", romName, dlogMs() - t0);
+	const bool ok = makeCache(romName, art, w, h, icon, banner);
+	boxartFree(art);
+	return ok;
 }
 
-static void pictureFiles(const char *romName, char *iconFile, char *bannerFile, size_t size)
+int boxartFetch(const char *romName, u8 *icon, u8 *banner)
 {
-	char name[256];
+	if(boxartPictures(romName, icon, banner)) return 1;
+	char name[256], enc[768], url[1024];
 	thumbName(name, sizeof(name), romName);
-	snprintf(iconFile, size, ICON_DIR "/%s.rgba", name);
-	snprintf(bannerFile, size, BANNER_DIR "/%s.rgba", name);
+	urlEncode(enc, sizeof(enc), name);
+	snprintf(url, sizeof(url), BOXART_URL "%s.png", enc);
+	Buf b = {0};
+	int r = download(url, &b);
+	if(r == 1)
+	{
+		const double t0 = dlogMs();
+		int w, h, n;
+		u8 *art = stbi_load_from_memory(b.data, (int)b.len, &w, &h, &n, 4);
+		dlog("box art %.40s: decode %.0f ms", romName, dlogMs() - t0);
+		if(art)
+		{
+			if(!makeCache(romName, art, w, h, icon, banner)) r = -1;
+			stbi_image_free(art);
+		}
+		else r = 0; // not a picture
+	}
+	free(b.data);
+	return r;
 }
 
 bool boxartPrepared(const char *romName)
 {
-	char iconFile[320], bannerFile[320];
-	pictureFiles(romName, iconFile, bannerFile, sizeof(iconFile));
+	char file[300];
+	cachePath(file, sizeof(file), romName);
 	struct stat st;
-	if(stat(iconFile, &st) != 0 || stat(bannerFile, &st) != 0) return false;
-	FILE *f = fopen(bannerFile, "rb");
-	char head[4] = {0};
-	const bool ok = f && fread(head, 1, 4, f) == 4 && memcmp(head, BANNER_MAGIC, 4) == 0;
-	if(f) fclose(f);
-	return ok;
+	return stat(file, &st) == 0 && st.st_size == CACHE_BYTES;
 }
 
 bool boxartPrepare(const char *romName)
 {
 	if(boxartPrepared(romName)) return true;
-	u8 *icon = malloc(48 * 48 * 4), *banner = malloc(256 * 128 * 4);
-	const bool ok = icon && banner && picturesLocked(romName, icon, banner);
-	free(icon);
-	free(banner);
-	return ok;
-}
-
-static bool picturesLocked(const char *romName, u8 *icon, u8 *banner)
-{
-	char name[256], iconFile[320], bannerFile[320];
-	thumbName(name, sizeof(name), romName);
-	snprintf(iconFile, sizeof(iconFile), ICON_DIR "/%s.rgba", name);
-	snprintf(bannerFile, sizeof(bannerFile), BANNER_DIR "/%s.rgba", name);
-	const bool iconOk = !icon || readExact(iconFile, icon, 48 * 48 * 4, NULL);
-	const bool bannerOk = !banner || readExact(bannerFile, banner, 256 * 128 * 4, BANNER_MAGIC);
-	if(iconOk && bannerOk) return true;
-
-	// made once from the box art (decoding it takes long), then kept small on the SD
-	const double t0 = dlogMs();
-	int w, h;
-	u8 *art = boxartLoadCached(romName, &w, &h);
-	const double t1 = dlogMs();
-	if(!art) { dlog("pictures %.40s: no box art (%.0f ms)", romName, t1 - t0); return false; }
-	u8 *ic = malloc(48 * 48 * 4), *bn = malloc(256 * 128 * 4);
-	if(ic && bn)
-	{
-		boxartMakeIcon(ic, art, w, h);
-		boxartMakeBanner(bn, art, w, h);
-		const double t2 = dlogMs();
-		mkdir(ICON_DIR, 0777);
-		mkdir(BANNER_DIR, 0777);
-		writeExact(iconFile, ic, 48 * 48 * 4, NULL);
-		writeExact(bannerFile, bn, 256 * 128 * 4, BANNER_MAGIC);
-		dlog("pictures %.40s: read+decode %.0f, make %.0f, write %.0f ms (%dx%d)", romName, t1 - t0, t2 - t1, dlogMs() - t2, w, h);
-		if(icon) memcpy(icon, ic, 48 * 48 * 4);
-		if(banner) memcpy(banner, bn, 256 * 128 * 4);
-	}
-	boxartFree(art);
-	const bool ok = ic && bn;
-	free(ic);
-	free(bn);
-	return ok;
+	return boxartPictures(romName, NULL, NULL);
 }
 
 bool boxartIcon(const char *romName, u8 *icon)
 {
-	if(boxartPictures(romName, icon, NULL)) return true;
+	// only what is on the SD (never made here: callers must not wait for a decode)
+	if(readCache(romName, icon, NULL)) return true;
 	boxartMakeIcon(icon, NULL, 0, 0);
 	return false;
 }
-
-// ---------------------------------------------------------------------------------------------
-// pictures made from the box art
 
 static void put(u8 *img, int stride, int x, int y, u8 r, u8 g, u8 b, u8 a)
 {
@@ -511,31 +518,19 @@ static double msSince(u64 t) { return (double)(svcGetSystemTick() - t) / 268111.
 
 bool boxartBench(const char *romName, double *ms)
 {
-	char file[300];
-	cachePath(file, sizeof(file), romName);
 	for(int i = 0; i < 4; i++) ms[i] = -1;
 	u64 t = svcGetSystemTick();
-	Buf b = {0};
-	if(!readFile(file, &b)) { free(b.data); return false; }
+	u8 *buf = malloc(CACHE_BYTES);
+	if(!buf) return false;
+	const bool cached = readCache(romName, buf, buf + ICON_BYTES);
 	ms[0] = msSince(t);
-	t = svcGetSystemTick();
-	int w, h, n;
-	u8 *art = stbi_load_from_memory(b.data, (int)b.len, &w, &h, &n, 4);
-	free(b.data);
-	ms[1] = msSince(t);
-	if(!art) return false;
-	u8 *icon = malloc(48 * 48 * 4), *banner = malloc(256 * 128 * 4);
-	if(!icon || !banner) { free(icon); free(banner); stbi_image_free(art); return false; }
-	t = svcGetSystemTick();
-	boxartMakeIcon(icon, art, w, h);
-	boxartMakeBanner(banner, art, w, h);
-	ms[2] = msSince(t);
-	stbi_image_free(art);
-	t = svcGetSystemTick();
-	writeExact("sdmc:/3ds/advance_menu/bench.rgba", banner, 256 * 128 * 4, NULL);
-	remove("sdmc:/3ds/advance_menu/bench.rgba");
-	ms[3] = msSince(t);
-	free(icon);
-	free(banner);
-	return true;
+	if(cached)
+	{
+		t = svcGetSystemTick();
+		writeWhole("sdmc:/3ds/advance_menu/bench.bin", buf, CACHE_BYTES);
+		remove("sdmc:/3ds/advance_menu/bench.bin");
+		ms[3] = msSince(t);
+	}
+	free(buf);
+	return cached;
 }

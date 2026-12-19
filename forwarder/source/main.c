@@ -57,7 +57,8 @@ static void cleanName(char *out, size_t size, const char *rom)
 	if(!o) snprintf(out, size, "%s", base);
 }
 
-// the icon the app keeps of the box art (icons/<file name with &*/:`<>?\|" as _>.rgba)
+// the icon the app keeps of the box art: cache/<file name with &*/:`<>?\|" as _>.bin ("AMC1" +
+// 48x48 RGBA icon + banner), or icons/<...>.rgba of an older version
 static void loadIcon(const char *rom)
 {
 	const char *slash = strrchr(rom, '/');
@@ -68,13 +69,29 @@ static void loadIcon(const char *rom)
 	for(char *p = base; *p; p++)
 		if(strchr("&*/:`<>?\\|\"", *p)) *p = '_';
 	char path[320];
-	snprintf(path, sizeof(path), ICON_DIR "/%s.rgba", base);
-	FILE *f = fopen(path, "rb");
-	if(!f) return;
 	u8 *px = malloc(48 * 48 * 4);
-	if(px && fread(px, 1, 48 * 48 * 4, f) == 48 * 48 * 4) uiPicLoad(&g_icon, px, 48, 48);
+	if(!px) return;
+	bool ok = false;
+	snprintf(path, sizeof(path), "sdmc:/3ds/advance_menu/cache/%s.bin", base);
+	FILE *f = fopen(path, "rb");
+	if(f)
+	{
+		char magic[4];
+		ok = fread(magic, 1, 4, f) == 4 && memcmp(magic, "AMC1", 4) == 0 && fread(px, 1, 48 * 48 * 4, f) == 48 * 48 * 4;
+		fclose(f);
+	}
+	if(!ok)
+	{
+		snprintf(path, sizeof(path), ICON_DIR "/%s.rgba", base);
+		f = fopen(path, "rb");
+		if(f)
+		{
+			ok = fread(px, 1, 48 * 48 * 4, f) == 48 * 48 * 4;
+			fclose(f);
+		}
+	}
+	if(ok) uiPicLoad(&g_icon, px, 48, 48);
 	free(px);
-	fclose(f);
 }
 
 // one frame: the game on top, a panel with the text below

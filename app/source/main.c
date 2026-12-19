@@ -437,8 +437,7 @@ static void playText(char *out, size_t size, const Game *g)
 static void artThread(void *arg)
 {
 	(void)arg;
-	u8 *icon = malloc(48 * 48 * 4), *banner = malloc(256 * 128 * 4);
-	while(!g_artQuit && icon && banner)
+	while(!g_artQuit)
 	{
 		// the game nearest to the selection first
 		const int sel = g_wantSel;
@@ -451,13 +450,13 @@ static void artThread(void *arg)
 		if(pick < 0) break;
 		Game *g = &g_games[pick];
 		dlog("box art: download game %d (%.30s)", pick, g->name);
-		const int r = boxartFetch(g->base);
+		const int r = boxartFetch(g->base, NULL, NULL); // icon and banner made here, onto the SD
 		if(r == 1)
 		{
-			const bool made = boxartPictures(g->base, icon, banner); // made here, not in the menu
 			LightLock_Lock(&g_picLock);
 			g_prepTodo++;
-			if(made) { g->prepared = true; g_prepDone++; }
+			g->prepared = true;
+			g_prepDone++;
 			g->art = ART_CACHED;
 			LightLock_Unlock(&g_picLock);
 			g->artChanged = true;
@@ -466,8 +465,6 @@ static void artThread(void *arg)
 		else { g_artOffline = true; break; }
 		g_artDone++;
 	}
-	free(icon);
-	free(banner);
 	g_artRunning = false;
 }
 
@@ -476,6 +473,16 @@ static void artThread(void *arg)
 static void readArtStates(void)
 {
 	for(int i = 0; i < g_count; i++) g_games[i].art = boxartCached(g_games[i].base) ? ART_CACHED : ART_UNKNOWN;
+}
+
+// play time for the dashboard (SD writes): in the background, after the menu is up
+static Thread g_choreThread = NULL;
+static void choreThread(void *arg)
+{
+	(void)arg;
+	const double t0 = dlogMs();
+	syncPlayTime();
+	dlog("play time for the dashboard: %.0f ms", dlogMs() - t0);
 }
 
 static void startArtThread(void)
@@ -920,6 +927,7 @@ static void startGame(int sel)
 			frame(sel, &ov);
 			frame(sel, &ov);
 			stopArtThread();
+			if(g_choreThread) threadJoin(g_choreThread, 3000000000ULL); // play time written to the end
 			svcSleepThread(200000000LL); // the text is seen
 			dlog("--- restart into the game");
 			dlogFlush();
@@ -945,10 +953,10 @@ static bool makeIcon(int idx, Overlay *ov, char *status, size_t statusSize, char
 	frame(idx, ov);
 	frame(idx, ov);
 	const bool had = boxartCached(g->base);
-	const bool art = had || boxartFetch(g->base) == 1;
 	u8 icon[48 * 48 * 4];
-	u8 *banner = art ? malloc(256 * 128 * 4) : NULL;
-	if(!banner || !boxartPictures(g->base, icon, banner))
+	u8 *banner = malloc(256 * 128 * 4);
+	const bool art = banner && boxartFetch(g->base, icon, banner) == 1;
+	if(!art)
 	{
 		boxartMakeIcon(icon, NULL, 0, 0);
 		free(banner);
@@ -1139,9 +1147,9 @@ static void speedTest(int sel)
 			if(t) { threadJoin(t, U64_MAX); threadFree(t); ran = true; }
 		}
 		if(!ran) snprintf(lines[core], sizeof(lines[core]), L("Kern %d: nicht verf\xC3\xBCgbar", "Core %d: not available"), core);
-		else snprintf(lines[core], sizeof(lines[core]), "%s %d: %.0f / %.0f / %.0f / %.0f ms", L("Kern", "Core"), core, j.ms[0], j.ms[1], j.ms[2], j.ms[3]);
+		else snprintf(lines[core], sizeof(lines[core]), L("Kern %d: lesen %.0f, schreiben %.0f ms", "Core %d: read %.0f, write %.0f ms"), core, j.ms[0], j.ms[3]);
 	}
-	snprintf(ov.text, sizeof(ov.text), "%s\n%s\n%s\n%s\n%s", L("Lesen / Entpacken / Bild / Schreiben", "Read / decode / picture / write"),
+	snprintf(ov.text, sizeof(ov.text), "%s\n%s\n%s\n%s\n%s", L("Bilder eines Spiels (147 KB)", "One game's pictures (147 KB)"),
 	         lines[0], lines[1], lines[2], g_games[game].name);
 	// also as a file (for a look on the PC)
 	FILE *f = fopen("sdmc:/3ds/advance_menu/speedtest.txt", "a");
@@ -1273,11 +1281,19 @@ int main(void)
 	removeAutoboot();
 	scanGames();
 	readPlayLog();
-	syncPlayTime();
 	dlog("--- start: %d games", g_count);
 	readArtStates();
 	startPicThread();
 	startArtThread();
+	{
+		bool n3ds = false;
+		APT_CheckNew3DS(&n3ds);
+		s32 prio = 0x30;
+		svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+		if(n3ds) g_choreThread = threadCreate(choreThread, NULL, 32 * 1024, prio + 1, 2, false);
+		if(!g_choreThread) g_choreThread = threadCreate(choreThread, NULL, 32 * 1024, prio + 1, 1, false);
+		if(!g_choreThread) g_choreThread = threadCreate(choreThread, NULL, 32 * 1024, prio + 2, -2, false);
+	}
 	hidSetRepeatParameters(15, 4);
 
 	int sel = 0;
@@ -1325,6 +1341,7 @@ int main(void)
 	}
 
 	dlog("--- exit");
+	if(g_choreThread) { threadJoin(g_choreThread, U64_MAX); threadFree(g_choreThread); g_choreThread = NULL; }
 	stopArtThread();
 	stopPicThread();
 	dlogFlush();
