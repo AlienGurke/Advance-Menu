@@ -1395,7 +1395,7 @@ int main(void)
 {
 	osSetSpeedupEnable(true); // New 3DS: 804 MHz
 	dlogInit();
-	g_debugLog = true; // for now on unless the settings say otherwise
+	g_debugLog = false; // (switched on in the settings)
 	gfxInitDefault();
 	if(!uiInit())
 	{
