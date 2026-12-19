@@ -83,8 +83,8 @@ jobs:
         with:
           name: forwarder-template
           path: tmpl
-      - name: Libraries (curl)
-        run: dkp-pacman -Sy --needed --noconfirm 3ds-curl 3ds-mbedtls 3ds-zlib
+      - name: Libraries (curl, from the container)
+        run: ls /opt/devkitpro/portlibs/3ds/lib | grep -E "curl|mbed|libz" || true
       - name: Build
         run: |
           mkdir -p app/data
