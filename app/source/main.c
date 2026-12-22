@@ -64,6 +64,7 @@ typedef struct
 	bool prepared;            // icon and banner are on the SD (made from the box art)
 	u8 *fresh;                // just downloaded: the pictures in memory until they are on the SD
 	volatile bool toStore;    // fresh still to be written (by the chore thread)
+	bool storeFailed;     // its pictures could not be written (SD full)
 } Game;
 
 enum { ICON_NONE = 0, ICON_WORKING, ICON_TILED, ICON_DONE };
@@ -366,11 +367,10 @@ static void syncPlayTime(void)
 		const u64 tid = gbaTid(ps->file, g ? g->code : NULL);
 		bool known = false;
 		for(u32 k = 0; k < haveCount && !known; k++)
-			known = rd32le(have + k * 32) == (u32)tid && rd32le(have + k * 32 + 4) == (u32)(tid >> 32) &&
-			        rd32le(have + k * 32 + 8) == ps->start;
+			// (by the time alone: the ID can be another one after the ROM was renamed or removed)
+			known = rd32le(have + k * 32 + 8) == ps->start && rd32le(have + k * 32 + 12) == ps->seconds;
 		for(u32 k = 0; k < addCount && !known; k++)
-			known = rd32le(add + k * 32) == (u32)tid && rd32le(add + k * 32 + 8) == ps->start &&
-			        rd32le(add + k * 32 + 4) == (u32)(tid >> 32);
+			known = rd32le(add + k * 32 + 8) == ps->start && rd32le(add + k * 32 + 12) == ps->seconds;
 		if(known) continue;
 		u8 *e = add + addCount * 32;
 		memset(e, 0, 32);
@@ -503,8 +503,9 @@ static bool storeOne(void)
 	{
 		Game *g = &g_games[i];
 		if(!g->toStore) continue;
-		boxartStore(g->base, g->fresh); // (fresh is only freed here)
+		const bool stored = boxartStore(g->base, g->fresh); // (fresh is only freed here)
 		LightLock_Lock(&g_picLock);
+		g->storeFailed = !stored;
 		g->toStore = false;
 		free(g->fresh);
 		g->fresh = NULL;
@@ -713,10 +714,11 @@ static bool picWork(void)
 		{
 			// its file was broken (and is removed): the box art is fetched again
 			LightLock_Lock(&g_picLock);
-			g->art = ART_UNKNOWN;
+			// (or it could not be written, SD full: not fetched again and again)
+			g->art = g->storeFailed ? ART_MISSING : ART_UNKNOWN;
 			if(!g->prepared) { g->prepared = true; g_prepDone++; }
 			LightLock_Unlock(&g_picLock);
-			g_artRestart = true;
+			if(!g->storeFailed) g_artRestart = true;
 		}
 	}
 	u8 *iconTiled = NULL, *bannerTiled = NULL;
@@ -1113,7 +1115,19 @@ static bool makeIcon(int idx, Overlay *ov, char *status, size_t statusSize, char
 			art = true;
 		}
 		LightLock_Unlock(&g_picLock);
-		if(!art) art = boxartFetch(g->base, icon, banner) == 1;
+		if(!art)
+		{
+			const int r = boxartFetch(g->base, icon, banner);
+			art = r == 1;
+			if(r < 0 && g->fwd)
+			{
+				// offline: the icon it has stays (it may have its picture)
+				free(banner);
+				snprintf(err, errSize, "%s", L("Keine Verbindung - Symbol bleibt, wie es ist.", "No connection - the icon stays as it is."));
+				snprintf(ov->text, sizeof(ov->text), "%s", first);
+				return false;
+			}
+		}
 	}
 	if(!art)
 	{

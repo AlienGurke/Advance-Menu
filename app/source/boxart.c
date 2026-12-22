@@ -178,7 +178,6 @@ static int downloadLocked(int slot, const char *url, Buf *b)
 	const CURLcode res = curl_easy_perform(c);
 	long code = 0;
 	curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-	if(res != CURLE_OK) { curl_easy_cleanup(c); g_curl[slot] = NULL; } // a broken connection: new next time
 	double tDns = 0, tTcp = 0, tTls = 0, tFirst = 0;
 	curl_easy_getinfo(c, CURLINFO_NAMELOOKUP_TIME, &tDns);
 	curl_easy_getinfo(c, CURLINFO_CONNECT_TIME, &tTcp);
@@ -186,6 +185,7 @@ static int downloadLocked(int slot, const char *url, Buf *b)
 	curl_easy_getinfo(c, CURLINFO_STARTTRANSFER_TIME, &tFirst);
 	dlog("download %d: name %.0f, connect %.0f, TLS %.0f, first byte %.0f ms", slot, tDns * 1000, tTcp * 1000,
 	     tTls * 1000, tFirst * 1000);
+	if(res != CURLE_OK) { curl_easy_cleanup(c); g_curl[slot] = NULL; } // a broken connection: new next time
 	dlog("download %d: curl %d, HTTP %ld, %u bytes, %.0f ms", slot, (int)res, code, (unsigned)b->len, dlogMs() - t0);
 	if(res == CURLE_OK && code == 200 && b->len > 8) return 1;
 	return res == CURLE_OK && code == 404 ? 0 : -1;
@@ -290,6 +290,17 @@ static bool readCache(const char *romName, u8 *icon, u8 *banner)
 	cachePath(file, sizeof(file), romName);
 	FILE *f = fopen(file, "rb");
 	if(!f) return false;
+	setvbuf(f, NULL, _IONBF, 0); // (straight into our memory: buffered it goes in pieces of 1 KB)
+	if(icon && !banner)
+	{
+		// only the icon: its part of the file (the file is only ever written whole)
+		u8 magic[4];
+		const bool good = fseek(f, 0, SEEK_END) == 0 && ftell(f) == CACHE_BYTES && fseek(f, 0, SEEK_SET) == 0 &&
+		                  fread(magic, 1, 4, f) == 4 && memcmp(magic, CACHE_MAGIC, 4) == 0 &&
+		                  fread(icon, 1, ICON_BYTES, f) == ICON_BYTES;
+		if(good) { fclose(f); return true; }
+		fseek(f, 0, SEEK_SET);
+	}
 	u8 *buf = malloc(CACHE_BYTES);
 	if(!buf) { fclose(f); return false; }
 	const bool ok = fread(buf, 1, CACHE_BYTES, f) == CACHE_BYTES && fgetc(f) == EOF && memcmp(buf, CACHE_MAGIC, 4) == 0 &&
@@ -409,6 +420,18 @@ int boxartDownloadMem(const char *romName, u8 *image)
 	snprintf(url, sizeof(url), BOXART_URL "%s.png", enc);
 	Buf b = {0};
 	int r = download(url, &b);
+	// some games share another one's picture: the file then only holds that one's name (a link)
+	if(r == 1 && b.len > 4 && b.len < sizeof(name) && memcmp(b.data + b.len - 4, ".png", 4) == 0 &&
+	   !memchr(b.data, '/', b.len) && !memchr(b.data, 0, b.len))
+	{
+		memcpy(name, b.data, b.len - 4);
+		name[b.len - 4] = 0;
+		dlog("box art %.40s: link to %.60s", romName, name);
+		urlEncode(enc, sizeof(enc), name);
+		snprintf(url, sizeof(url), BOXART_URL "%s.png", enc);
+		b.len = 0;
+		r = download(url, &b);
+	}
 	if(r == 1)
 	{
 		const double t0 = dlogMs();

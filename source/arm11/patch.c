@@ -293,12 +293,13 @@ static Result patchUPS(const FHandle patchHandle, u32 *romSize) {
 	return res;
 }
 
-Result patchRom(const char *const gamePath, u32 *romSize) {
+Result patchRom(const char *const gamePath, u32 *romSize, const bool allowSkip) {
 	Result res = RES_OK;
 
 	//if X is held during launch, skip patching
+	//(Advance Menu: not when started from the menu or a HOME icon - X is held then to start at all)
 	hidScanInput();
-	if(hidKeysHeld() == KEY_X)
+	if(allowSkip && hidKeysHeld() == KEY_X)
 		return res;
 
 	//get base path for game with 'gba' extension removed

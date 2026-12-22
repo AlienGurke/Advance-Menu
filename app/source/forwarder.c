@@ -85,29 +85,62 @@ static bool readMap(u64 tid, char *rom, size_t romSize)
 	return true;
 }
 
-bool fwdFind(const char *romPath, u64 *tidOut)
+// all maps of installed titles, read once (reading them for every game took games x icons files)
+typedef struct { u64 tid; char *rom; } FwdMap;
+static FwdMap *g_maps = NULL;
+static int g_mapCount = 0;
+static bool g_mapsRead = false;
+
+static void dropMaps(void)
 {
+	for(int i = 0; i < g_mapCount; i++) free(g_maps[i].rom);
+	free(g_maps);
+	g_maps = NULL;
+	g_mapCount = 0;
+	g_mapsRead = false;
+}
+
+static void readMaps(void)
+{
+	g_mapsRead = true;
 	DIR *d = opendir(MAP_DIR);
-	if(!d) return false;
+	if(!d) return;
+	int cap = 0;
 	struct dirent *e;
-	bool found = false;
-	while(!found && (e = readdir(d)) != NULL)
+	while((e = readdir(d)) != NULL)
 	{
 		if(strlen(e->d_name) != 20) continue; // 16 hex digits + ".txt"
 		const u64 tid = strtoull(e->d_name, NULL, 16);
 		char rom[512];
-		if(readMap(tid, rom, sizeof(rom)) && strcmp(rom, romPath) == 0 && titleInstalled(tid))
+		if(!readMap(tid, rom, sizeof(rom)) || !titleInstalled(tid)) continue;
+		if(g_mapCount == cap)
 		{
-			*tidOut = tid;
-			found = true;
+			cap = cap ? cap * 2 : 32;
+			FwdMap *m = realloc(g_maps, cap * sizeof(FwdMap));
+			if(!m) break;
+			g_maps = m;
 		}
+		g_maps[g_mapCount].tid = tid;
+		g_maps[g_mapCount].rom = strdup(rom);
+		if(!g_maps[g_mapCount].rom) break;
+		g_mapCount++;
 	}
 	closedir(d);
-	return found;
+}
+
+bool fwdFind(const char *romPath, u64 *tidOut)
+{
+	if(!g_mapsRead) readMaps();
+	for(int i = 0; i < g_mapCount; i++)
+		if(strcmp(g_maps[i].rom, romPath) == 0) { *tidOut = g_maps[i].tid; return true; }
+	return false;
 }
 
 static u64 pickTid(const char *romPath)
 {
+	// the icon it has already (it may sit behind an ID that is free again by now)
+	u64 own = 0;
+	if(fwdFind(romPath, &own)) return own;
 	const u32 h = crc32(romPath);
 	for(u32 i = 0; i < 0xFFF; i++)
 	{
@@ -331,12 +364,14 @@ bool fwdInstall(const char *romPath, const char *title, const u8 *icon48, const 
 		ok = true;
 	} while(0);
 
+	dropMaps(); // (read again when asked next)
 	free(cia);
 	return ok;
 }
 
 bool fwdRemove(u64 tid, char *err, size_t errSize)
 {
+	dropMaps();
 	const Result r = AM_DeleteTitle(MEDIATYPE_SD, tid);
 	if(R_FAILED(r) && titleInstalled(tid))
 	{

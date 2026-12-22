@@ -324,7 +324,8 @@ Result oafInitAndRun(void)
 			res = fsLoadPathFromFile("autoboot.txt", filePath);
 			// Advance Menu: used once (a forwarder writes it before each start; left behind it
 			// would skip the list every time)
-			if(res == RES_OK) fUnlink("autoboot.txt");
+			const bool fromMenu = res == RES_OK;
+			if(fromMenu) fUnlink("autoboot.txt");
 			if(res == RES_FR_NO_FILE)
 			{
 				res = showFileBrowser(filePath);
@@ -360,7 +361,7 @@ Result oafInitAndRun(void)
 			else
 				saveType = detectSaveType(romSize, g_oafConfig.defaultSave);
 
-			patchRom(romFilePath, &romSize);
+			patchRom(romFilePath, &romSize, !fromMenu);
 			free(romFilePath);
 
 			// Set audio output and volume.
