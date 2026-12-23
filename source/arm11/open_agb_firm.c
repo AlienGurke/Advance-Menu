@@ -25,6 +25,7 @@
 #include "fs.h"
 #include "arm11/fmt.h"
 #include "arm11/drivers/mcu.h"
+#include "arm11/drivers/timer.h"
 #include "drivers/gfx.h"
 #include "arm11/drivers/hid.h"
 #include "fsutil.h"
@@ -448,6 +449,8 @@ void oafFinish(void)
 	// frameReadyEvent deleted by this function.
 	OAF_videoExit();
 	g_frameReadyEvent = 0;
-	LGY11_deinit(); // (writes the save)
+	// The save, up to 3 times if the SD card refuses (LGY11_deinit() tries once more)
+	for(u32 i = 0; i < 3 && LGY_backupGbaSave() != RES_OK; i++) TIMER_sleepMs(100);
+	LGY11_deinit();
 	writePlayLog();
 }

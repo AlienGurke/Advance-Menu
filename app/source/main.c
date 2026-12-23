@@ -990,9 +990,11 @@ static bool findPayload(char *name, size_t nameSize)
 		if(strncasecmp(e->d_name, "x_", 2) != 0) continue;
 		const char *dot = strrchr(e->d_name, '.');
 		if(!dot || strcasecmp(dot, ".firm") != 0) continue;
+		// (another FIRM on X would not start the game chosen here)
+		if(!strcasestr(e->d_name, "advance_menu")) continue;
 		snprintf(name, nameSize, "%s", e->d_name);
 		found = true;
-		if(strcasestr(e->d_name, "advance_menu")) break; // ours wins
+		break;
 	}
 	closedir(d);
 	return found;

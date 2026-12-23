@@ -1,0 +1,18 @@
+diff --git a/source/arm9/drivers/lgy9.c b/source/arm9/drivers/lgy9.c
+index 8ace58a..07a17c8 100644
+--- a/source/arm9/drivers/lgy9.c
++++ b/source/arm9/drivers/lgy9.c
+@@ -177,10 +177,10 @@ Result LGY_backupGbaSave(void)
+ 		sha((u32*)LGY9_SAVE_LOC, saveSize, newHash, SHA_IN_BIG | SHA_256_MODE, SHA_OUT_BIG);
+ 		if(memcmp(g_saveHash, newHash, 32) != 0) // Backup save if changed.
+ 		{
+-			// Update hash.
+-			memcpy(g_saveHash, newHash, 32);
+-
+ 			res = fsQuickWrite(g_savePath, (void*)LGY9_SAVE_LOC, saveSize);
++
++			// Update hash (only if it is written: otherwise it is tried again next time).
++			if(res == RES_OK) memcpy(g_saveHash, newHash, 32);
+ 		}
+ 
+ 		// Map savegame region back to ARM7 side.

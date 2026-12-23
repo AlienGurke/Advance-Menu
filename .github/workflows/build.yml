@@ -21,7 +21,8 @@ jobs:
           fetch-depth: 0
       - name: Build
         run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory '*'
+          git -C libraries/libn3ds apply ../patches/libn3ds-save-retry.patch
           make -j"$(nproc)"
       - name: Package
         run: |
